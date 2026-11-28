@@ -23,9 +23,9 @@ Some dongles hide their access point after joining your home Wi-Fi. This does no
 
 ## Data Is Slow Or Occasionally Missing
 
-The live data update interval defaults to 60 seconds. Inverter, battery, meter, and dongle-warning data have separate pollers, while device inventory and settings refresh hourly. All of the integration's requests share one queue so the dongle receives only one request at a time. A slow request can therefore delay another poller, and related entities may update at slightly different times.
+Live data updates every 60 seconds. Inverter, battery, meter, and dongle-warning data have separate pollers, while device inventory and settings refresh hourly. All of the integration's requests share one queue so the dongle receives only one request at a time. A slow request can therefore delay another poller, and related entities may update at slightly different times.
 
-- Keep the default interval while diagnosing the problem.
+- If you set up a [custom polling interval](Custom-Polling-Interval), turn automatic polling back on while diagnosing the problem.
 - Remove duplicate REST sensors or other software polling the dongle.
 - On V2 systems, check **WiFi signal strength** and improve coverage if the signal is weak.
 - Check the dongle **Warnings** entity.
@@ -34,7 +34,7 @@ The live data update interval defaults to 60 seconds. Inverter, battery, meter, 
 
 An individual value may show `unknown` while its device is sleeping or that field is absent from an otherwise successful response. If one inverter or battery fails while its peers update, only that device's live entities become unavailable. If an entire endpoint family fails, all entities supplied by that poller become unavailable, while the other pollers continue updating. They recover automatically after a successful response.
 
-After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts instead of repeatedly loading an unresponsive dongle. It returns to your configured interval as soon as an update succeeds. Transient all-zero battery responses are ignored so they do not replace the last valid readings. If every battery response is all-zero for three consecutive updates, the battery poller uses the same backoff.
+After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts instead of repeatedly loading an unresponsive dongle. It returns to 60 seconds as soon as an update succeeds. Transient all-zero battery responses are ignored so they do not replace the last valid readings. If every battery response is all-zero for three consecutive updates, the battery poller uses the same backoff.
 
 ## Energy Now View Is Empty
 

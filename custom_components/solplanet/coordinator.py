@@ -55,6 +55,7 @@ def error_detail(err: Exception) -> str:
     return str(err) or type(err).__name__
 
 
+LIVE_UPDATE_INTERVAL = timedelta(seconds=60)
 METADATA_UPDATE_INTERVAL = timedelta(hours=1)
 FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
 MAX_FAILED_UPDATES = 3

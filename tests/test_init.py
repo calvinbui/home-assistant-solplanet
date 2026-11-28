@@ -17,26 +17,25 @@ from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
+    CUSTOM_POLLING_URL,
     DOMAIN,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
-    MAX_INTERVAL,
     METER_IDENTIFIER,
-    MIN_INTERVAL,
 )
-from custom_components.solplanet.coordinator import SolplanetRuntimeData
+from custom_components.solplanet.coordinator import LIVE_UPDATE_INTERVAL, SolplanetRuntimeData
 
 
-def _entry(*, interval: int = 60) -> SimpleNamespace:
+def _entry() -> SimpleNamespace:
     """Return the config-entry surface used by setup."""
     return SimpleNamespace(
         data={CONF_HOST: "inverter.local"},
-        options={CONF_INTERVAL: interval},
+        options={},
         entry_id="entry-id",
         runtime_data=None,
         async_on_unload=Mock(),
         version=1,
-        minor_version=3,
+        minor_version=4,
     )
 
 
@@ -314,7 +313,7 @@ async def test_async_setup_registers_services() -> None:
 async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
     """A full setup forwards every importable platform and wires all coordinators."""
     hass = _hass()
-    entry = _entry(interval=1)
+    entry = _entry()
     api = SimpleNamespace(version="v2")
     client = Mock()
     registry = _registry()
@@ -375,7 +374,8 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
     battery.async_refresh.assert_awaited_once()
     meter.async_refresh.assert_awaited_once()
     dongle.async_refresh.assert_awaited_once()
-    assert inverter_factory.call_args.args[3].total_seconds() == MIN_INTERVAL
+    assert inverter_factory.call_args.args[3] == LIVE_UPDATE_INTERVAL
+    assert LIVE_UPDATE_INTERVAL.total_seconds() == 60
     assert isinstance(entry.runtime_data, SolplanetRuntimeData)
     assert entry.runtime_data.metadata_coordinator is metadata
     entry.async_on_unload.assert_called_once_with("remove-listener")
@@ -391,40 +391,6 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
         entry,
         integration.PLATFORMS,
     )
-
-
-@pytest.mark.asyncio
-async def test_setup_entry_clamps_large_poll_interval() -> None:
-    """Setup clamps persisted out-of-range intervals before creating live coordinators."""
-    hass = _hass()
-    entry = _entry(interval=99999)
-    api = SimpleNamespace(version="v2")
-    registry = _registry()
-    metadata = SimpleNamespace(
-        async_config_entry_first_refresh=AsyncMock(),
-        async_add_listener=Mock(return_value=None),
-        last_update_success=True,
-    )
-    live = [SimpleNamespace(async_refresh=AsyncMock()) for _ in range(4)]
-
-    with (
-        patch.object(integration, "async_get_clientsession", return_value="session"),
-        patch.object(integration, "SolplanetClient"),
-        patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)),
-        patch.object(integration.dr, "async_get", return_value=registry),
-        patch.object(integration, "SolplanetMetadataUpdateCoordinator", return_value=metadata),
-        patch.object(
-            integration,
-            "SolplanetInverterUpdateCoordinator",
-            return_value=live[0],
-        ) as inverter_factory,
-        patch.object(integration, "SolplanetBatteryUpdateCoordinator", return_value=live[1]),
-        patch.object(integration, "SolplanetMeterUpdateCoordinator", return_value=live[2]),
-        patch.object(integration, "SolplanetDongleUpdateCoordinator", return_value=live[3]),
-    ):
-        assert await integration.async_setup_entry(hass, entry) is True
-
-    assert inverter_factory.call_args.args[3].total_seconds() == MAX_INTERVAL
 
 
 @pytest.mark.asyncio
@@ -460,79 +426,155 @@ async def test_unload_entry_returns_platform_unload_result() -> None:
     hass.config_entries.async_unload_platforms.assert_awaited_with(entry, integration.PLATFORMS)
 
 
+def _stored_entry(minor_version: int, data: dict, options: dict | None = None) -> SimpleNamespace:
+    """Return a stored config entry as an earlier version left it."""
+    return SimpleNamespace(
+        version=1,
+        minor_version=minor_version,
+        data=data,
+        options=options or {},
+        entry_id=f"entry-{minor_version}",
+        title="Roof inverter",
+    )
+
+
 @pytest.mark.asyncio
-async def test_migrate_entry_versions() -> None:
-    """Migration rejects future versions and moves settings from data to options."""
+async def test_migrate_entry_rejects_future_versions() -> None:
+    """An entry written by a newer major version is not touched."""
     hass = _hass()
-    future = SimpleNamespace(
-        version=2,
-        minor_version=0,
-        data={},
-        options={},
-        entry_id="future",
-    )
+    future = SimpleNamespace(version=2, minor_version=0, data={}, options={}, entry_id="future")
+
     assert await integration.async_migrate_entry(hass, future) is False
-
-    old = SimpleNamespace(
-        version=1,
-        minor_version=1,
-        data={CONF_HOST: "inverter.local"},
-        options={},
-        entry_id="old",
-    )
-    assert await integration.async_migrate_entry(hass, old) is True
-    hass.config_entries.async_update_entry.assert_called_once_with(
-        old,
-        data={CONF_HOST: "inverter.local"},
-        options={CONF_INTERVAL: 60, CONF_MODBUS_TELEMETRY_FALLBACKS: False},
-        version=1,
-        minor_version=3,
-    )
-
-    hass.config_entries.async_update_entry.reset_mock()
-    configured = SimpleNamespace(
-        version=1,
-        minor_version=2,
-        data={
-            CONF_HOST: "inverter.local",
-            CONF_MAC: "c0:48:2f:20:00:01",
-            CONF_INTERVAL: 30,
-            CONF_MODBUS_TELEMETRY_FALLBACKS: True,
-        },
-        options={},
-        entry_id="configured",
-    )
-    assert await integration.async_migrate_entry(hass, configured) is True
-    hass.config_entries.async_update_entry.assert_called_once_with(
-        configured,
-        data={CONF_HOST: "inverter.local", CONF_MAC: "c0:48:2f:20:00:01"},
-        options={CONF_INTERVAL: 30, CONF_MODBUS_TELEMETRY_FALLBACKS: True},
-        version=1,
-        minor_version=3,
-    )
-    assert configured.data[CONF_INTERVAL] == 30
-
-    hass.config_entries.async_update_entry.reset_mock()
-    existing_options = SimpleNamespace(
-        version=1,
-        minor_version=2,
-        data={CONF_HOST: "inverter.local", CONF_INTERVAL: 30},
-        options={CONF_INTERVAL: 120},
-        entry_id="existing-options",
-    )
-    assert await integration.async_migrate_entry(hass, existing_options) is True
-    assert hass.config_entries.async_update_entry.call_args.kwargs["options"] == {
-        CONF_INTERVAL: 120,
-        CONF_MODBUS_TELEMETRY_FALLBACKS: False,
-    }
-
-    hass.config_entries.async_update_entry.reset_mock()
-    current = SimpleNamespace(
-        version=1,
-        minor_version=3,
-        data={CONF_HOST: "inverter.local"},
-        options={CONF_INTERVAL: 30},
-        entry_id="current",
-    )
-    assert await integration.async_migrate_entry(hass, current) is True
     hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "expected_options"),
+    [
+        pytest.param(
+            _stored_entry(1, {CONF_HOST: "inverter.local"}),
+            {CONF_MODBUS_TELEMETRY_FALLBACKS: False},
+            id="1.1 without an interval",
+        ),
+        pytest.param(
+            _stored_entry(2, {CONF_HOST: "inverter.local", CONF_INTERVAL: 60}),
+            {CONF_MODBUS_TELEMETRY_FALLBACKS: False},
+            id="1.2 with the default interval",
+        ),
+        pytest.param(
+            _stored_entry(
+                3,
+                {CONF_HOST: "inverter.local"},
+                {CONF_INTERVAL: 60, CONF_MODBUS_TELEMETRY_FALLBACKS: True},
+            ),
+            {CONF_MODBUS_TELEMETRY_FALLBACKS: True},
+            id="1.3 with the default interval",
+        ),
+    ],
+)
+async def test_migrate_entry_drops_a_default_interval_silently(
+    entry: SimpleNamespace, expected_options: dict
+) -> None:
+    """Entries that never changed the interval migrate without a repair issue."""
+    hass = _hass()
+    with patch.object(integration.ir, "async_create_issue") as create_issue:
+        assert await integration.async_migrate_entry(hass, entry) is True
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        data={CONF_HOST: "inverter.local"},
+        options=expected_options,
+        version=1,
+        minor_version=4,
+    )
+    create_issue.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "expected_data", "expected_options", "interval"),
+    [
+        pytest.param(
+            _stored_entry(
+                2,
+                {
+                    CONF_HOST: "inverter.local",
+                    CONF_MAC: "c0:48:2f:20:00:01",
+                    CONF_INTERVAL: 30,
+                    CONF_MODBUS_TELEMETRY_FALLBACKS: True,
+                },
+            ),
+            {CONF_HOST: "inverter.local", CONF_MAC: "c0:48:2f:20:00:01"},
+            {CONF_MODBUS_TELEMETRY_FALLBACKS: True},
+            "30",
+            id="1.2 with settings in the entry data",
+        ),
+        pytest.param(
+            _stored_entry(
+                3,
+                {CONF_HOST: "inverter.local"},
+                {CONF_INTERVAL: 120, CONF_MODBUS_TELEMETRY_FALLBACKS: False},
+            ),
+            {CONF_HOST: "inverter.local"},
+            {CONF_MODBUS_TELEMETRY_FALLBACKS: False},
+            "120",
+            id="1.3 with settings in the entry options",
+        ),
+    ],
+)
+async def test_migrate_entry_reports_a_removed_custom_interval(
+    entry: SimpleNamespace, expected_data: dict, expected_options: dict, interval: str
+) -> None:
+    """A custom interval is dropped and the user is told how to replace it."""
+    hass = _hass()
+    original_data = dict(entry.data)
+    with patch.object(integration.ir, "async_create_issue") as create_issue:
+        assert await integration.async_migrate_entry(hass, entry) is True
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        data=expected_data,
+        options=expected_options,
+        version=1,
+        minor_version=4,
+    )
+    assert entry.data == original_data
+    create_issue.assert_called_once_with(
+        hass,
+        DOMAIN,
+        f"polling_interval_removed_{entry.entry_id}",
+        is_fixable=True,
+        is_persistent=True,
+        learn_more_url=CUSTOM_POLLING_URL,
+        severity=integration.ir.IssueSeverity.WARNING,
+        translation_key="polling_interval_removed",
+        translation_placeholders={
+            "name": "Roof inverter",
+            "interval": interval,
+            "url": CUSTOM_POLLING_URL,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_migrate_entry_leaves_current_entries_alone() -> None:
+    """An entry already on the current version is not rewritten."""
+    hass = _hass()
+    current = _stored_entry(4, {CONF_HOST: "inverter.local"}, {CONF_MODBUS_TELEMETRY_FALLBACKS: True})
+    with patch.object(integration.ir, "async_create_issue") as create_issue:
+        assert await integration.async_migrate_entry(hass, current) is True
+
+    hass.config_entries.async_update_entry.assert_not_called()
+    create_issue.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_remove_entry_deletes_its_repair_issue() -> None:
+    """Deleting a config entry also removes the interval notice raised for it."""
+    hass = _hass()
+    entry = _entry()
+    with patch.object(integration.ir, "async_delete_issue") as delete_issue:
+        await integration.async_remove_entry(hass, entry)
+
+    delete_issue.assert_called_once_with(hass, DOMAIN, "polling_interval_removed_entry-id")

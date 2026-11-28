@@ -10,10 +10,10 @@ METER_IDENTIFIER = "meter"
 DONGLE_IDENTIFIER = "dongle"
 
 CONF_MODBUS_TELEMETRY_FALLBACKS = "modbus_telemetry_fallbacks"
+# Only read by the config entry migration: live data is polled at a fixed interval.
 CONF_INTERVAL = "interval"
-DEFAULT_INTERVAL = 60
-MIN_INTERVAL = 10
-MAX_INTERVAL = 3600
+
+CUSTOM_POLLING_URL = "https://github.com/calvinbui/home-assistant-solplanet/wiki/Custom-Polling-Interval"
 
 INVERTER_ERROR_CODES = {
     0: "No error",

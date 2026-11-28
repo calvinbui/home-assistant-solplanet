@@ -23,13 +23,9 @@ from . import SolplanetConfigEntry
 from .api_adapter import SolplanetApiAdapter
 from .client import SolplanetClient
 from .const import (
-    CONF_INTERVAL,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
-    DEFAULT_INTERVAL,
     DOMAIN,
     DONGLE_IDENTIFIER,
-    MAX_INTERVAL,
-    MIN_INTERVAL,
 )
 from .validation import normalize_mac_address
 
@@ -114,7 +110,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Solplanet."""
 
     VERSION = 1
-    MINOR_VERSION = 3
+    MINOR_VERSION = 4
 
     _discovered_data: dict[str, Any]
     _discovered_title: str
@@ -297,16 +293,12 @@ class SolplanetOptionsFlow(OptionsFlowWithReload):
         if user_input is not None:
             return self.async_create_entry(data=user_input)
 
-        options = self.config_entry.options
         schema = probatio.Schema(
             {
                 probatio.Required(
                     CONF_MODBUS_TELEMETRY_FALLBACKS,
-                    default=options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
+                    default=self.config_entry.options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
                 ): bool,
-                probatio.Required(
-                    CONF_INTERVAL, default=options.get(CONF_INTERVAL, DEFAULT_INTERVAL)
-                ): probatio.All(probatio.Coerce(int), probatio.Range(min=MIN_INTERVAL, max=MAX_INTERVAL)),
             }
         )
 

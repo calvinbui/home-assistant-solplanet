@@ -40,13 +40,11 @@
     "step": {
       "init": {
         "title": "Configure Solplanet",
-        "description": "Set live telemetry polling (10-3600 seconds). Device metadata and settings update hourly.",
+        "description": "Live data updates every 60 seconds. Device metadata and settings update hourly.",
         "data": {
-          "interval": "Live data update interval (seconds)",
           "modbus_telemetry_fallbacks": "Enable Modbus telemetry fallbacks"
         },
         "data_description": {
-          "interval": "Seconds between live telemetry updates.",
           "modbus_telemetry_fallbacks": "Use Modbus to read missing sensor data."
         }
       }
@@ -136,6 +134,19 @@
     },
     "update_failed": {
       "message": "Error fetching Solplanet {source} data: {error}"
+    }
+  },
+  "issues": {
+    "polling_interval_removed": {
+      "title": "The Solplanet update interval setting was removed",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "The Solplanet update interval setting was removed",
+            "description": "The live data update interval of {interval} seconds set for {name} is no longer applied. Solplanet now polls live data every 60 seconds.\n\nTo poll at a different rate, turn off **Enable polling for changes** in the integration's system options and call the **Update entity** action from an automation. [Custom polling interval]({url}) has a ready-made example.\n\nSelect **Submit** to dismiss this message."
+          }
+        }
+      }
     }
   },
   "entity": {

@@ -12,6 +12,7 @@
 
 - [Battery Modes and Schedules](Battery-Modes-and-Schedules)
 - [Power Limit Control](Power-Limit-Control)
+- [Custom Polling Interval](Custom-Polling-Interval)
 
 **Reference**
 

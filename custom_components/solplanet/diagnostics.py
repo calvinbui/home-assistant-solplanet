@@ -12,9 +12,7 @@ from homeassistant.core import HomeAssistant
 from . import SolplanetConfigEntry
 from .const import (
     BATTERY_IDENTIFIER,
-    CONF_INTERVAL,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
-    DEFAULT_INTERVAL,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
     METER_IDENTIFIER,
@@ -155,7 +153,6 @@ async def async_get_config_entry_diagnostics(
             "minor_version": entry.minor_version,
             "data": async_redact_data({CONF_HOST: entry.data.get(CONF_HOST)}, {CONF_HOST}),
             "options": {
-                CONF_INTERVAL: entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL),
                 CONF_MODBUS_TELEMETRY_FALLBACKS: entry.options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
             },
         },

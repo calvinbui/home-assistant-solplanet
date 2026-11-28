@@ -1,11 +1,7 @@
 rules:
   # Bronze
   action-setup: done
-  appropriate-polling:
-    status: todo
-    comment: >-
-      Live data is polled every 60 seconds by default. The interval deliberately stays
-      user-configurable in the options flow because dongles differ in how much load they tolerate.
+  appropriate-polling: done
   brands: done
   common-modules: done
   config-flow-test-coverage: done
@@ -67,9 +63,7 @@ rules:
   exception-translations: done
   icon-translations: done
   reconfiguration-flow: done
-  repair-issues:
-    status: exempt
-    comment: The integration has no repairable authentication or provisioning failures requiring a repair flow.
+  repair-issues: done
   stale-devices: done
 
   # Platinum
