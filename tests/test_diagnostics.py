@@ -24,6 +24,7 @@ from custom_components.solplanet.client import (
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
+    CONF_MODBUS_TELEMETRY_FALLBACKS,
     DOMAIN,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
@@ -53,7 +54,8 @@ async def test_config_entry_diagnostics_are_useful_and_redacted(hass) -> None:
         domain=DOMAIN,
         title="inverter.private.example",
         unique_id="DONGLE-SERIAL",
-        data={CONF_HOST: "inverter.private.example", CONF_INTERVAL: 60},
+        data={CONF_HOST: "inverter.private.example"},
+        options={CONF_INTERVAL: 45},
     )
     entry.add_to_hass(hass)
 
@@ -168,7 +170,11 @@ async def test_config_entry_diagnostics_are_useful_and_redacted(hass) -> None:
     }
     assert diagnostics["config_entry"]["title"] == REDACTED
     assert diagnostics["config_entry"]["unique_id"] == REDACTED
-    assert diagnostics["config_entry"]["data"][CONF_HOST] == REDACTED
+    assert diagnostics["config_entry"]["data"] == {CONF_HOST: REDACTED}
+    assert diagnostics["config_entry"]["options"] == {
+        CONF_INTERVAL: 45,
+        CONF_MODBUS_TELEMETRY_FALLBACKS: False,
+    }
     assert diagnostics["coordinators"] == {
         "metadata": {
             "initialized": True,

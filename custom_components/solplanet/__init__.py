@@ -19,6 +19,7 @@ from .const import (
     BATTERY_MANUFACTURER_NAMES,
     BATTERY_MODEL_NAMES,
     CONF_INTERVAL,
+    CONF_MODBUS_TELEMETRY_FALLBACKS,
     DEFAULT_INTERVAL,
     DOMAIN,
     DONGLE_IDENTIFIER,
@@ -299,7 +300,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
     runtime.metadata_coordinator = coordinator
     await coordinator.async_config_entry_first_refresh()
 
-    configured_interval = int(entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL))
+    configured_interval = int(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL))
     live_interval = timedelta(seconds=max(MIN_INTERVAL, min(configured_interval, MAX_INTERVAL)))
 
     runtime.inverter_coordinator = SolplanetInverterUpdateCoordinator(
@@ -374,10 +375,18 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: SolplanetConfig
         # This means the user has downgraded from a future version
         return False
 
-    if config_entry.version == 1 and config_entry.minor_version < 2:
-        # 1.1 → 1.2: CONF_INTERVAL was added; inject the default for existing entries.
-        new_data = {**config_entry.data, CONF_INTERVAL: DEFAULT_INTERVAL}
-        hass.config_entries.async_update_entry(config_entry, data=new_data, version=1, minor_version=2)
-        _LOGGER.info("Entry %s migrated to version 1.2.", config_entry.entry_id)
+    if config_entry.version == 1 and config_entry.minor_version < 3:
+        # 1.3: the polling interval and the Modbus fallback toggle are not needed to
+        # connect, so they move from the entry data to its options.
+        new_data = dict(config_entry.data)
+        new_options = {
+            CONF_INTERVAL: new_data.pop(CONF_INTERVAL, DEFAULT_INTERVAL),
+            CONF_MODBUS_TELEMETRY_FALLBACKS: new_data.pop(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
+            **config_entry.options,
+        }
+        hass.config_entries.async_update_entry(
+            config_entry, data=new_data, options=new_options, version=1, minor_version=3
+        )
+        _LOGGER.info("Entry %s migrated to version 1.3.", config_entry.entry_id)
 
     return True

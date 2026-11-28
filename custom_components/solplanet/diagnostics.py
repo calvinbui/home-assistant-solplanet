@@ -13,6 +13,7 @@ from . import SolplanetConfigEntry
 from .const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
+    CONF_MODBUS_TELEMETRY_FALLBACKS,
     DEFAULT_INTERVAL,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
@@ -152,13 +153,11 @@ async def async_get_config_entry_diagnostics(
             "unique_id": REDACTED,
             "version": entry.version,
             "minor_version": entry.minor_version,
-            "data": async_redact_data(
-                {
-                    CONF_HOST: entry.data.get(CONF_HOST),
-                    CONF_INTERVAL: entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL),
-                },
-                {CONF_HOST},
-            ),
+            "data": async_redact_data({CONF_HOST: entry.data.get(CONF_HOST)}, {CONF_HOST}),
+            "options": {
+                CONF_INTERVAL: entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL),
+                CONF_MODBUS_TELEMETRY_FALLBACKS: entry.options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
+            },
         },
         "protocol_version": runtime.api.version,
         "supported_device_types": list(PROTOCOL_DEVICE_TYPES.get(runtime.api.version, DEVICE_TYPES)),

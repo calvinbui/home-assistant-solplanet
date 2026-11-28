@@ -50,7 +50,10 @@ from custom_components.solplanet.modbus import DataType
 
 def _entry(*, modbus_telemetry_fallbacks: bool = False) -> MockConfigEntry:
     return MockConfigEntry(
-        data={CONF_INTERVAL: DEFAULT_INTERVAL, CONF_MODBUS_TELEMETRY_FALLBACKS: modbus_telemetry_fallbacks},
+        options={
+            CONF_INTERVAL: DEFAULT_INTERVAL,
+            CONF_MODBUS_TELEMETRY_FALLBACKS: modbus_telemetry_fallbacks,
+        },
         domain="solplanet",
     )
 
@@ -1617,7 +1620,7 @@ async def test_modbus_telemetry_fallbacks_requires_opt_in(configured: bool | Non
     api = _api()
     api.get_inverter_data.return_value = GetInverterDataResponse(pac=123)
     entry = MockConfigEntry(
-        domain=DOMAIN, data=({} if configured is None else {CONF_MODBUS_TELEMETRY_FALLBACKS: configured})
+        domain=DOMAIN, options=({} if configured is None else {CONF_MODBUS_TELEMETRY_FALLBACKS: configured})
     )
     runtime = SolplanetRuntimeData(api)
     runtime.data[INVERTER_IDENTIFIER] = {"inv": {"info": SimpleNamespace(add=7)}}

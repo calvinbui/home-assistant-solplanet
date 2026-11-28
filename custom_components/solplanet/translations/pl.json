@@ -3,16 +3,11 @@
     "step": {
       "user": {
         "data": {
-          "host": "Adres IP / host falownika Solplanet",
-        "interval": "Interwał odświeżania danych bieżących (sekundy)"
+          "host": "Adres IP / host falownika Solplanet"
         }
       },
       "reconfigure": {
-        "title": "Rekonfiguruj Solplanet",
-      "description": "Ustaw odpytywanie danych bieżących (10-3600 sekund). Metadane i ustawienia są odświeżane co godzinę.",
-        "data": {
-        "interval": "Interwał odświeżania danych bieżących (sekundy)"
-        }
+        "title": "Rekonfiguruj Solplanet"
       }
     },
     "error": {

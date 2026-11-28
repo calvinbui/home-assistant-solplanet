@@ -3,12 +3,10 @@
     "step": {
       "user": {
         "data": {
-          "host": "Solplanet inverter IP address / host",
-          "interval": "Live data update interval (seconds)"
+          "host": "Solplanet inverter IP address / host"
         },
         "data_description": {
-          "host": "The local IP address or hostname of the Solplanet network dongle.",
-          "interval": "Seconds between live telemetry updates."
+          "host": "The local IP address or hostname of the Solplanet network dongle."
         }
       },
       "dhcp_confirm": {
@@ -17,14 +15,12 @@
       },
       "reconfigure": {
         "title": "Reconfigure Solplanet",
-        "description": "Change the dongle address and live telemetry polling interval. The address is validated before the configuration is updated.",
+        "description": "Change the dongle address. The address is validated before the configuration is updated.",
         "data": {
-          "host": "Solplanet dongle IP address / host",
-          "interval": "Live data update interval (seconds)"
+          "host": "Solplanet dongle IP address / host"
         },
         "data_description": {
-          "host": "The new local IP address or hostname of the same Solplanet network dongle.",
-          "interval": "Seconds between live telemetry updates."
+          "host": "The new local IP address or hostname of the same Solplanet network dongle."
         }
       }
     },
