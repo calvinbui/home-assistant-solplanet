@@ -1,6 +1,7 @@
 """Tests for Solplanet polling coordinators."""
 
 import asyncio
+import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
@@ -126,6 +127,72 @@ async def test_inverter_failure_only_marks_failed_device() -> None:
     assert coordinator.failed_device_ids == {"inv-2"}
     assert runtime.data[INVERTER_IDENTIFIER]["inv-1"]["data"] == {"pac": 100}
     assert runtime.data[INVERTER_IDENTIFIER]["inv-2"]["data"] is None
+
+
+@pytest.mark.asyncio
+async def test_single_device_failure_is_logged_once_and_once_on_recovery(caplog) -> None:
+    """A device that fails while its peers update is reported once, then once when it returns."""
+    hass = HomeAssistant("/tmp")
+    offline = RuntimeError("offline")
+    api = SimpleNamespace(
+        get_inverter_data=AsyncMock(
+            side_effect=[
+                # inv-2 stops answering
+                {"pac": 1},
+                offline,
+                # still failing: no second message
+                {"pac": 2},
+                TimeoutError(),
+                # everything fails: Home Assistant reports the update instead
+                offline,
+                offline,
+                # inv-1 is back with the update, inv-2 was already reported
+                {"pac": 3},
+                offline,
+                # inv-2 answers again
+                {"pac": 4},
+                {"pac": 5},
+                # nothing left to report
+                {"pac": 6},
+                {"pac": 7},
+            ]
+        )
+    )
+    runtime = SolplanetRuntimeData(api)
+    runtime.data[INVERTER_IDENTIFIER] = {"inv-1": {"data": None}, "inv-2": {"data": None}}
+    coordinator = SolplanetInverterUpdateCoordinator(hass, runtime, _entry(), timedelta(seconds=10))
+
+    def device_messages() -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.INFO and record.name == "custom_components.solplanet.coordinator"
+        ]
+
+    with caplog.at_level(logging.INFO, logger="custom_components.solplanet.coordinator"):
+        await coordinator.async_refresh()
+        assert device_messages() == ["Solplanet inverter inv-2 is unavailable: offline"]
+
+        await coordinator.async_refresh()
+        assert len(device_messages()) == 1
+
+        await coordinator.async_refresh()
+        assert not coordinator.last_update_success
+        assert coordinator.failed_device_ids == {"inv-1", "inv-2"}
+        assert len(device_messages()) == 1
+
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        assert coordinator.failed_device_ids == {"inv-2"}
+        assert [message for message in device_messages() if "inv-1" in message] == []
+        assert sum("is unavailable" in message for message in device_messages()) == 1
+
+        await coordinator.async_refresh()
+        assert coordinator.failed_device_ids == set()
+        assert device_messages()[-1] == "Solplanet inverter inv-2 is available again"
+
+        await coordinator.async_refresh()
+        assert sum("is available again" in message for message in device_messages()) == 1
 
 
 @pytest.mark.asyncio

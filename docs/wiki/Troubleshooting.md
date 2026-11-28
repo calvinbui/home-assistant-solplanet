@@ -32,7 +32,7 @@ The live data update interval defaults to 60 seconds. Inverter, battery, meter, 
 - If the **Reboot** button is available, restart the dongle only after allowing a normal update to finish.
 - Review **Settings > System > Logs** and search for `solplanet`.
 
-An individual value may show `unknown` while its device is sleeping or that field is absent from an otherwise successful response. If one inverter or battery fails while its peers update, only that device's live entities become unavailable. If an entire endpoint family fails, all entities supplied by that poller become unavailable, while the other pollers continue updating. They recover automatically after a successful response.
+An individual value may show `unknown` while its device is sleeping or that field is absent from an otherwise successful response. If one inverter or battery fails while its peers update, only that device's live entities become unavailable. The log records this once, and once more when the device answers again. If an entire endpoint family fails, all entities supplied by that poller become unavailable, while the other pollers continue updating. They recover automatically after a successful response.
 
 After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts instead of repeatedly loading an unresponsive dongle. It returns to your configured interval as soon as an update succeeds. Transient all-zero battery responses are ignored so they do not replace the last valid readings. If every battery response is all-zero for three consecutive updates, the battery poller uses the same backoff.
 
