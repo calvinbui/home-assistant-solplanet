@@ -61,6 +61,51 @@ def test_inverter_catalog_handles_sleeping_and_live_dimensions() -> None:
     assert len(sleeping) == 17
 
 
+def test_enum_sensors_declare_every_state_they_can_report() -> None:
+    """Enum sensors list their states, and open-ended text sensors are not enums."""
+    coordinator = FakeCoordinator()
+    coordinator.data[METER_IDENTIFIER]["v1"] = {
+        "data": SimpleNamespace(pac=1),
+        "info": SimpleNamespace(regulate=10, abs=0, exp_m=500),
+    }
+    catalog = [
+        *sensor.create_inverter_entities_description(coordinator, "inv-1"),
+        *sensor.create_battery_entities_description(coordinator, "bat-1"),
+        *sensor.create_dongle_entities_description(coordinator, "dongle-1"),
+        *sensor.create_meter_entities_description(coordinator, "meter-1"),
+        *sensor.create_meter_entities_description(coordinator, "v1"),
+    ]
+    enums = {item.unique_id_suffix: item for item in catalog if item.options is not None}
+
+    assert all(
+        (item.device_class is sensor.SensorDeviceClass.ENUM) is (item.options is not None) for item in catalog
+    )
+    assert set(enums) == {"power_limit_control", "power_limit_phase_mode", "power_limit_type"}
+    assert enums["power_limit_control"].options == [
+        "Disabled",
+        "Limit power",
+        "Limit current",
+        "Zero power",
+        "Enabled (unknown type)",
+    ]
+    assert enums["power_limit_phase_mode"].options == ["Phase-balanced", "Phase-specific"]
+    assert enums["power_limit_type"].options == ["Absolute power", "Percentage of rated power"]
+
+    payloads = [
+        {},
+        {"regulate": 10},
+        *({"regulate": 10, "ctrlType": code, "abs": code, "limitType": code} for code in (0, 1, 2, 9, "bad")),
+    ]
+    for description in enums.values():
+        states = {description.data_field_value_mapper(payload) for payload in payloads}
+        assert states - {None} <= set(description.options)
+
+    # The inverter status and error code fall back to "Unknown (code: N)", so they are plain text.
+    by_key = {item.key: item for item in catalog}
+    assert by_key["inv-1_flg"].device_class is None
+    assert by_key["inv-1_err"].device_class is None
+
+
 def test_meter_catalog_covers_v2_submeter_v1_and_limit_modes() -> None:
     """Meter descriptions distinguish V2 main meters, sub-meters and V1 data."""
     coordinator = FakeCoordinator()

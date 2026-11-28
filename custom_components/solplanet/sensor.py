@@ -100,6 +100,17 @@ def _create_dict_mapper(
     return map_dict
 
 
+POWER_LIMIT_CONTROL_TYPES = {
+    0: "Limit power",
+    1: "Limit current",
+    2: "Zero power",
+}
+POWER_LIMIT_CONTROL_DISABLED = "Disabled"
+POWER_LIMIT_CONTROL_UNKNOWN = "Enabled (unknown type)"
+POWER_LIMIT_PHASE_MODES = {0: "Phase-balanced", 1: "Phase-specific"}
+POWER_LIMIT_TYPES = {0: "Absolute power", 1: "Percentage of rated power"}
+
+
 def _power_limit_int(data: Any, field: str) -> int | None:
     """Return one power-limit field as an integer from a dict or response model."""
     value = data.get(field) if isinstance(data, dict) else getattr(data, field, None)
@@ -116,19 +127,15 @@ def _power_limit_control(data: Any) -> str | None:
     if data is None:
         return None
     if _power_limit_int(data, "regulate") != 10:
-        return "Disabled"
+        return POWER_LIMIT_CONTROL_DISABLED
 
     has_ctrl_type = "ctrlType" in data if isinstance(data, dict) else hasattr(data, "ctrlType")
     if not has_ctrl_type:
-        return "Limit power"
+        return POWER_LIMIT_CONTROL_TYPES[0]
     ctrl_type = _power_limit_int(data, "ctrlType")
     if ctrl_type is None:
-        return "Enabled (unknown type)"
-    return {
-        0: "Limit power",
-        1: "Limit current",
-        2: "Zero power",
-    }.get(ctrl_type, "Enabled (unknown type)")
+        return POWER_LIMIT_CONTROL_UNKNOWN
+    return POWER_LIMIT_CONTROL_TYPES.get(ctrl_type, POWER_LIMIT_CONTROL_UNKNOWN)
 
 
 def _power_limit_enum(field: str, values: dict[int, str]) -> abc.Callable[[Any], str | None]:
@@ -166,6 +173,7 @@ def _power_limit_sensor(
     multiplier: float | None = None,
     unit: str | None = None,
     device_class: SensorDeviceClass | None = None,
+    options: list[str] | None = None,
 ) -> SolplanetSensorEntityDescription:
     """Create one meter power-limit diagnostic sensor description."""
     return SolplanetSensorEntityDescription(
@@ -179,6 +187,7 @@ def _power_limit_sensor(
         data_field_value_multiply=multiplier,
         native_unit_of_measurement=unit,
         device_class=device_class,
+        options=options,
         unique_id_suffix=suffix,
     )
 
@@ -190,7 +199,6 @@ def _create_power_limit_entities_description(
     compatibility: bool,
 ) -> list[SolplanetSensorEntityDescription]:
     """Create readable diagnostic entities for either meter-limit protocol."""
-    phase_mode_mapper = _power_limit_enum("abs", {0: "Phase-balanced", 1: "Phase-specific"})
     entities = [
         _power_limit_sensor(
             isn,
@@ -198,13 +206,19 @@ def _create_power_limit_entities_description(
             "power_limit_control",
             mapper=_power_limit_control,
             device_class=SensorDeviceClass.ENUM,
+            options=[
+                POWER_LIMIT_CONTROL_DISABLED,
+                *POWER_LIMIT_CONTROL_TYPES.values(),
+                POWER_LIMIT_CONTROL_UNKNOWN,
+            ],
         ),
         _power_limit_sensor(
             isn,
             data_type,
             "power_limit_phase_mode",
-            mapper=phase_mode_mapper,
+            mapper=_power_limit_enum("abs", POWER_LIMIT_PHASE_MODES),
             device_class=SensorDeviceClass.ENUM,
+            options=list(POWER_LIMIT_PHASE_MODES.values()),
         ),
     ]
 
@@ -227,8 +241,9 @@ def _create_power_limit_entities_description(
                 isn,
                 data_type,
                 "power_limit_type",
-                mapper=_power_limit_enum("limitType", {0: "Absolute power", 1: "Percentage of rated power"}),
+                mapper=_power_limit_enum("limitType", POWER_LIMIT_TYPES),
                 device_class=SensorDeviceClass.ENUM,
+                options=list(POWER_LIMIT_TYPES.values()),
             ),
             _power_limit_sensor(
                 isn,
@@ -321,7 +336,6 @@ def create_inverter_entities_description(
             data_field_data_type="data",
             data_field_path=["flg"],
             data_field_NaN_value=0xFF,
-            device_class=SensorDeviceClass.ENUM,
             data_field_value_mapper=_create_dict_mapper(INVERTER_STATUS),
         ),
         SolplanetSensorEntityDescription(
@@ -332,7 +346,6 @@ def create_inverter_entities_description(
             data_field_data_type="data",
             data_field_path=["err"],
             data_field_value_mapper=_create_dict_mapper(INVERTER_ERROR_CODES),
-            device_class=SensorDeviceClass.ENUM,
         ),
         SolplanetSensorEntityDescription(
             key=f"{isn}_fac",
