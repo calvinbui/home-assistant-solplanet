@@ -303,6 +303,39 @@ async def test_dhcp_discovery_requires_confirmation_and_creates_entry(hass) -> N
     assert created["result"].unique_id == "PSN-1"
 
 
+async def test_user_flow_completes_while_discovery_is_pending(hass, user_input) -> None:
+    """Manual setup is not aborted by an unconfirmed discovery of the same device."""
+    discovery_info = _dhcp_info()
+    info = {
+        "title": "inverter.local",
+        "unique_id": "PSN-1",
+        "mac_addresses": {"c0:48:2f:20:00:01"},
+        "inverter_count": 1,
+    }
+
+    with (
+        patch("custom_components.solplanet.config_flow.validate_input", AsyncMock(return_value=info)),
+        patch.object(integration, "async_setup_entry", AsyncMock(return_value=True)),
+    ):
+        discovered = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_DHCP},
+            data=discovery_info,
+        )
+        assert discovered["step_id"] == "dhcp_confirm"
+
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_USER},
+            data=user_input,
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id == "PSN-1"
+    assert not hass.config_entries.flow.async_progress()
+
+
 @pytest.mark.parametrize(
     ("configured_host", "configured_title", "expected_host", "expected_title"),
     [
