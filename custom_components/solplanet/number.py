@@ -5,7 +5,7 @@ from collections import abc
 from dataclasses import dataclass
 from typing import Any, override
 
-from homeassistant.components.number import NumberEntity, NumberEntityDescription
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription
 from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -80,6 +80,7 @@ def create_battery_entities_description(
         SolplanetNumberEntityDescription(
             key=f"{isn}_soc_max",
             translation_key="soc_max",
+            device_class=NumberDeviceClass.BATTERY,
             entity_category=EntityCategory.CONFIG,
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="info",
@@ -93,6 +94,7 @@ def create_battery_entities_description(
         SolplanetNumberEntityDescription(
             key=f"{isn}_soc_min",
             translation_key="soc_min",
+            device_class=NumberDeviceClass.BATTERY,
             entity_category=EntityCategory.CONFIG,
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="info",
@@ -106,6 +108,7 @@ def create_battery_entities_description(
         SolplanetNumberEntityDescription(
             key=f"{isn}_schedule_pin",
             translation_key="schedule_input_power",
+            device_class=NumberDeviceClass.POWER,
             entity_category=EntityCategory.CONFIG,
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="schedule",
@@ -119,6 +122,7 @@ def create_battery_entities_description(
         SolplanetNumberEntityDescription(
             key=f"{isn}_schedule_pout",
             translation_key="schedule_output_power",
+            device_class=NumberDeviceClass.POWER,
             entity_category=EntityCategory.CONFIG,
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="schedule",
