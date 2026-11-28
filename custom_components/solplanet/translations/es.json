@@ -78,9 +78,6 @@
     "battery_soc_range_invalid": {
       "message": "El SOC mínimo ({soc_min} %) debe ser menor que el SOC máximo ({soc_max} %)."
     },
-    "communication_error": {
-      "message": "La comunicación con el inversor falló: {error}"
-    },
     "dongle_operation_unsupported_v1": {
       "message": "Las operaciones del dongle no se admiten con el protocolo V1."
     },

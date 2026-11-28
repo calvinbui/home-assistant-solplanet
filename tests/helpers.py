@@ -172,7 +172,7 @@ class FakeCoordinator:
             "set_inverter_power",
             "set_battery_power",
             "set_battery_sleep_enabled",
-            "set_battery_schedule_slots",
+            "modify_battery_schedule",
             "replace_battery_schedule_day",
             "set_meter_power_limit",
             "set_compatibility_meter_power_limit",

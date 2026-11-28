@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from time import monotonic
@@ -60,6 +61,8 @@ FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
 MAX_FAILED_UPDATES = 3
 
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
+type ScheduleSlots = dict[str, list[ScheduleSlot]]
+type ScheduleModifier = Callable[[ScheduleSlots], ScheduleSlots]
 
 
 def _is_complete_raw_schedule(raw_schedule: object) -> TypeGuard[dict[str, Any]]:
@@ -473,12 +476,20 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             ) from err
         self.runtime.store_battery_info(sn, info)
 
-    async def set_battery_schedule_slots(self, sn: str, slots: dict[str, list[ScheduleSlot]]) -> None:
-        """Set battery schedule slots."""
+    async def modify_battery_schedule(self, sn: str, modify: ScheduleModifier) -> None:
+        """Apply a change to a freshly read schedule and write the result once.
+
+        The schedule is read and written in one gateway turn, so the change is based
+        on what the inverter holds now rather than on the hourly cache. `modify`
+        receives a copy of the current slots per day and returns the slots to write;
+        it may raise a Home Assistant error to reject the change before anything is
+        written.
+        """
         try:
-            _LOGGER.debug("Setting schedule slots for %s: %s", sn, slots)
             async with self.runtime.coordinator_lock:
                 current = await self.__api.get_schedule()
+                slots = modify({day: list(current["slots"].get(day, [])) for day in BatterySchedule.DAYS})
+                _LOGGER.debug("Setting schedule slots for %s: %s", sn, slots)
                 raw_schedule = BatterySchedule.encode_schedule(
                     slots,
                     pin=current["raw"].get("Pin", 0),
@@ -492,6 +503,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="battery_operation_unsupported_v1",
             ) from err
+        except HomeAssistantError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

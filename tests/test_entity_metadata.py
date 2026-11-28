@@ -109,7 +109,6 @@ def test_exception_translation_catalogs_are_complete() -> None:
         "battery_operation_failed",
         "battery_operation_unsupported_v1",
         "battery_soc_range_invalid",
-        "communication_error",
         "dongle_operation_unsupported_v1",
         "invalid_schedule",
         "inverter_power_failed",

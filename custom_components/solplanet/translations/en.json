@@ -78,9 +78,6 @@
     "battery_soc_range_invalid": {
       "message": "Minimum SOC ({soc_min} %) must be lower than maximum SOC ({soc_max} %)."
     },
-    "communication_error": {
-      "message": "Communication with the inverter failed: {error}"
-    },
     "dongle_operation_unsupported_v1": {
       "message": "Dongle operations are not supported with the V1 protocol."
     },

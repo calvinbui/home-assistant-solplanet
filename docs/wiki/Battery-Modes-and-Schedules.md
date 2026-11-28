@@ -32,9 +32,9 @@ The ASW008K/010K-SH manual also says Custom mode requires the Ai-Dongle to maint
 8. Choose the day, start time, duration, and whether the slot should charge or discharge.
 9. Perform the action once for each slot you need.
 
-Wait for a successful integration update before changing a schedule, and first confirm that the existing schedule is visible in the Solplanet app. If the dongle's schedule data has not loaded, do not run a schedule action because existing slots may not be retained.
+Every schedule action reads the current schedule from the inverter immediately before it writes, so slots you added in the Solplanet app are kept. If the schedule cannot be read, the action fails and nothing is written.
 
-Each **Set Schedule Slots** call adds one slot to the schedule currently loaded by the integration; it does not intentionally replace existing slots. You can add up to six non-overlapping slots per day. A slot can start on the hour or half-hour and last one to four whole hours. Keep every slot within one day and do not use a duration that carries it past midnight.
+Each **Set Schedule Slots** call adds one slot to the schedule the inverter currently holds; it does not replace existing slots. You can add up to six non-overlapping slots per day. A slot can start on the hour or half-hour and last one to four whole hours. Keep every slot within one day and do not use a duration that carries it past midnight.
 
 For automation-managed schedules, use **Replace Schedule Day** to send the complete list of slots for one day in one Home Assistant action. The integration reads the current schedule immediately before writing, keeps the other days, and can include optional Schedule Input Power (`pin`) and Schedule Output Power (`pout`) values in the same API write. Use an empty `slots` list to clear only the selected day. This removes the empty intermediate schedule created by separate clear-and-add actions. The integration makes one device write, but cannot guarantee that inverter firmware applies that write transactionally.
 

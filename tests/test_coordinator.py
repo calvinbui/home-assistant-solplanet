@@ -599,36 +599,71 @@ async def test_battery_api_writes_and_errors(
 
 @pytest.mark.asyncio
 async def test_battery_schedule_writes() -> None:
-    """Schedule slot and power writes preserve the current power values."""
+    """Schedule changes start from a fresh read and preserve the current power values."""
     _, api, runtime, coordinator = _base_coordinator()
-    api.get_schedule.return_value = {"raw": {"Pin": 1000, "Pout": 2000}}
-    encoded = {"encoded": True}
-    with patch(
-        "custom_components.solplanet.coordinator.BatterySchedule.encode_schedule",
-        return_value=encoded,
-    ) as encode:
-        await coordinator.set_battery_schedule_slots("bat", {"charge": []})
-    encode.assert_called_once_with({"charge": []}, pin=1000, pout=2000)
-    api.set_schedule_slots.assert_awaited_once_with(encoded)
+    monday = ScheduleSlot(1, 0, 1, "charge")
+    wednesday = ScheduleSlot(18, 30, 2, "discharge")
+    fresh_slots = {"Mon": [monday], "Wen": [wednesday]}
+    api.get_schedule.return_value = {"raw": {"Pin": 1000, "Pout": 2000}, "slots": fresh_slots}
+    added = ScheduleSlot(8, 0, 1, "charge")
+    seen: dict[str, list[ScheduleSlot]] = {}
+
+    def add_tuesday(slots: dict[str, list[ScheduleSlot]]) -> dict[str, list[ScheduleSlot]]:
+        seen.update(slots)
+        slots["Mon"].clear()
+        return {**slots, "Mon": [monday], "Tus": [added]}
+
+    await coordinator.modify_battery_schedule("bat", add_tuesday)
+
+    # The change is based on what the inverter holds now, not on the hourly cache.
+    api.get_schedule.assert_awaited_once()
+    assert seen == {day: [] for day in BatterySchedule.DAYS} | {"Mon": [], "Wen": [wednesday]}
+    assert fresh_slots == {"Mon": [monday], "Wen": [wednesday]}
+    api.set_schedule_slots.assert_awaited_once_with(
+        {
+            "Mon": [monday.to_raw()],
+            "Tus": [added.to_raw()],
+            "Wen": [wednesday.to_raw()],
+            "Pin": 1000,
+            "Pout": 2000,
+        }
+    )
 
     await coordinator.set_battery_schedule_power(1200, 2200)
     api.set_schedule_power.assert_awaited_once_with(1200, 2200)
     await asyncio.sleep(0)
     assert runtime.coordinator.async_request_refresh.await_count == 2
 
+
+@pytest.mark.asyncio
+async def test_battery_schedule_change_is_not_written_when_it_cannot_be_based_on_a_fresh_read() -> None:
+    """A failed read or a rejected change never reaches the inverter."""
+    _, api, _, coordinator = _base_coordinator()
+    modify = Mock(side_effect=lambda slots: slots)
+
     api.get_schedule.side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_schedule_slots("bat", {})
+        await coordinator.modify_battery_schedule("bat", modify)
     _assert_translated_exception(exc_info.value, "battery_operation_unsupported_v1")
 
     api.get_schedule.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_schedule_slots("bat", {})
+        await coordinator.modify_battery_schedule("bat", modify)
     _assert_translated_exception(
         exc_info.value,
         "battery_operation_failed",
         {"error": "offline"},
     )
+    modify.assert_not_called()
+
+    api.get_schedule.side_effect = None
+    api.get_schedule.return_value = {"raw": {"Pin": 1000, "Pout": 2000}, "slots": {}}
+    rejection = ServiceValidationError(translation_domain=DOMAIN, translation_key="schedule_slot_limit")
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await coordinator.modify_battery_schedule("bat", Mock(side_effect=rejection))
+    assert exc_info.value is rejection
+
+    api.set_schedule_slots.assert_not_awaited()
 
     api.set_schedule_power.side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:

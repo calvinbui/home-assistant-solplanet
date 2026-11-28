@@ -6,13 +6,18 @@ from collections.abc import Callable, Mapping
 
 import probatio
 from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .client import BatterySchedule, BatteryWorkModes, ScheduleSlot
 from .const import BATTERY_IDENTIFIER, DOMAIN, METER_IDENTIFIER
-from .coordinator import SolplanetConfigEntry, SolplanetDataUpdateCoordinator, error_detail
+from .coordinator import (
+    ScheduleSlots,
+    SolplanetConfigEntry,
+    SolplanetDataUpdateCoordinator,
+    error_detail,
+)
 
 type ServiceTarget = Mapping[str, str | list[str]]
 type MeterPayload = dict[str, int]
@@ -245,59 +250,40 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 translation_key="no_valid_battery_targets",
             )
 
+        day: str = call.data["day"]
+        slot = ScheduleSlot(
+            start_hour=call.data["start_hour"],
+            start_minute=call.data["start_minute"],
+            duration=call.data["duration"],
+            mode=call.data["mode"],
+        )
+
+        def add_slot(slots: ScheduleSlots) -> ScheduleSlots:
+            """Append the slot to the day as the inverter currently holds it."""
+            day_slots = [*slots[day], slot]
+            if len(day_slots) > 6:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="schedule_slot_limit",
+                )
+            try:
+                ScheduleSlot.validate_slots(day_slots)
+            except ValueError as err:
+                # Overlaps and slots that cross midnight.
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="invalid_schedule",
+                    translation_placeholders={"error": error_detail(err)},
+                ) from err
+            return {**slots, day: day_slots}
+
         processed = False
         for isn in isns:
             for coordinator in _loaded_coordinators(hass):
                 if isn in coordinator.data[BATTERY_IDENTIFIER]:
-                    try:
-                        # Get current schedule; "slots" may be absent if the schedule fetch
-                        # failed at startup (coordinator stores "schedule": {} in that case).
-                        schedule_data = coordinator.data[BATTERY_IDENTIFIER][isn].get("schedule") or {}
-                        current_schedule = schedule_data.get("slots") or {}
-
-                        # Create new slot
-                        slot = ScheduleSlot.from_time(
-                            start=f"{call.data['start_hour']:02d}:{call.data['start_minute']:02d}",
-                            duration=call.data["duration"],
-                            mode=call.data["mode"],
-                        )
-
-                        # Get existing slots for the day
-                        new_slots: dict[str, list[ScheduleSlot]] = dict(current_schedule)
-                        # Validate a copy so a rejected slot cannot mutate the
-                        # coordinator's cached schedule in place.
-                        day_slots = list(new_slots.get(call.data["day"], []))
-
-                        if len(day_slots) >= 6:
-                            raise ServiceValidationError(
-                                translation_domain=DOMAIN,
-                                translation_key="schedule_slot_limit",
-                            )
-
-                        day_slots.append(slot)
-                        ScheduleSlot.validate_slots(
-                            day_slots
-                        )  # This will raise ValueError for validation issues
-
-                        new_slots[call.data["day"]] = day_slots
-                        await coordinator.set_battery_schedule_slots(isn, new_slots)
-                        processed = True
-                        break
-
-                    except ValueError as err:
-                        # Handle validation errors only (overlaps, duration, midnight crossing)
-                        raise ServiceValidationError(
-                            translation_domain=DOMAIN,
-                            translation_key="invalid_schedule",
-                            translation_placeholders={"error": error_detail(err)},
-                        ) from err
-                    except (KeyError, ConnectionError, TimeoutError) as err:
-                        # Handle specific API/network errors
-                        raise HomeAssistantError(
-                            translation_domain=DOMAIN,
-                            translation_key="communication_error",
-                            translation_placeholders={"error": error_detail(err)},
-                        ) from err
+                    await coordinator.modify_battery_schedule(isn, add_slot)
+                    processed = True
+                    break
 
         if not processed:
             raise ServiceValidationError(
@@ -317,21 +303,19 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 translation_key="no_valid_battery_targets",
             )
 
+        day: str = call.data["day"]
+
+        def clear_slots(slots: ScheduleSlots) -> ScheduleSlots:
+            """Empty one day, or every day, of the schedule the inverter currently holds."""
+            if day == "all":
+                return {schedule_day: [] for schedule_day in BatterySchedule.DAYS}
+            return {**slots, day: []}
+
         processed = False
         for isn in isns:
             for coordinator in _loaded_coordinators(hass):
                 if isn in coordinator.data[BATTERY_IDENTIFIER]:
-                    schedule_data = coordinator.data[BATTERY_IDENTIFIER][isn].get("schedule") or {}
-                    current_schedule = schedule_data.get("slots") or {}
-
-                    if call.data["day"] == "all":
-                        new_slots: dict[str, list[ScheduleSlot]] = {day: [] for day in BatterySchedule.DAYS}
-                    else:
-                        # Keep other days unchanged
-                        new_slots = dict(current_schedule)
-                        new_slots[call.data["day"]] = []
-
-                    await coordinator.set_battery_schedule_slots(isn, new_slots)
+                    await coordinator.modify_battery_schedule(isn, clear_slots)
                     processed = True
                     break
 

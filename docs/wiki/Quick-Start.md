@@ -173,7 +173,7 @@ To change a slot:
 1. Run **Solplanet: Clear Schedule** for that day.
 2. Add the day's required slots again.
 
-Wait for a successful integration update and check the existing schedule in the Solplanet app before changing it. This helps avoid losing slots if the dongle's schedule data has not loaded.
+Both actions read the current schedule from the inverter immediately before writing, so the other days and any slots added in the Solplanet app are kept. If the schedule cannot be read, the action fails and nothing is written.
 
 ## If It Does Not Work
 
