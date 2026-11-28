@@ -11,6 +11,8 @@ import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.typing import UNDEFINED
+from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.solplanet as integration
 from custom_components.solplanet.const import (
@@ -52,11 +54,14 @@ def _hass() -> SimpleNamespace:
 @pytest.fixture(autouse=True)
 def _patch_registry_entries() -> Iterator[None]:
     """Route the public config-entry lookup to the fake registry's entries."""
-    with patch.object(
-        integration.dr,
-        "async_entries_for_config_entry",
-        side_effect=lambda registry, entry_id: registry.entries_for_config_entry(entry_id),
-    ):
+    real_lookup = integration.dr.async_entries_for_config_entry
+
+    def lookup(registry, entry_id):
+        if isinstance(registry, dr.DeviceRegistry):
+            return real_lookup(registry, entry_id)
+        return registry.entries_for_config_entry(entry_id)
+
+    with patch.object(integration.dr, "async_entries_for_config_entry", side_effect=lookup):
         yield
 
 
@@ -136,11 +141,23 @@ def test_register_devices_covers_all_inventory_types() -> None:
         runtime_data=runtime,
     )
     registry = _registry()
+    registry.async_get_or_create.side_effect = lambda **kwargs: SimpleNamespace(
+        id=f"device-{min(kwargs['identifiers'])[1]}"
+    )
 
     integration._register_devices(registry, entry)
 
     assert registry.async_get_or_create.call_count == 7
     calls = [call.kwargs for call in registry.async_get_or_create.call_args_list]
+    # The dongles are the gateways; every other device is reached through the first one.
+    assert "via_device_id" not in calls[0]
+    assert "via_device_id" not in calls[1]
+    assert [call["via_device_id"] for call in calls[2:]] == ["device-dongle_DG-1"] * 5
+    assert (calls[0]["hw_version"], calls[0]["sw_version"]) == ("H1", "S1")
+    # Values the dongle does not report are left unset instead of stored as empty text.
+    assert (calls[1]["hw_version"], calls[1]["sw_version"]) == (None, None)
+    assert (calls[3]["hw_version"], calls[3]["sw_version"]) == ("1.0", "2.0")
+    assert calls[5]["model"] is None
     assert calls[0]["name"] == "Roof gateway"
     assert calls[0]["connections"] == {
         (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff"),
@@ -156,6 +173,43 @@ def test_register_devices_covers_all_inventory_types() -> None:
     assert calls[4]["model"] == "EASTRON SDM630-Modbus V2"
     assert calls[5]["name"] == "Meter"
     assert calls[6]["name"] == "Energy meter"
+
+
+async def test_register_devices_links_devices_to_the_dongle_in_the_registry(hass) -> None:
+    """The real device registry shows the inverter, battery and meter behind the dongle."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"})
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        data={
+            DONGLE_IDENTIFIER: {"DG-1": {"data": {"psn": "DG-1"}}},
+            INVERTER_IDENTIFIER: {
+                "INV-1": {"info": SimpleNamespace(isn="INV-1", model="ASW5000", msw="M", ssw="S", tsw="T")}
+            },
+            BATTERY_IDENTIFIER: {
+                "INV-1": {"info": SimpleNamespace(isn="INV-1", muf=None, mod=None, battery=None)}
+            },
+            METER_IDENTIFIER: {"MTR-1": {"app_info": {"sn": "MTR-1", "equipModel": 1}}},
+        }
+    )
+    registry = dr.async_get(hass)
+
+    integration._register_devices(registry, entry)
+
+    dongle = registry.async_get_device_by_identifier((DOMAIN, "dongle_DG-1"), entry.entry_id)
+    assert dongle is not None
+    assert dongle.via_device_id is None
+    assert (dongle.hw_version, dongle.sw_version) == (None, None)
+    for identifier in ("INV-1", "battery_INV-1", "meter_MTR-1"):
+        device = registry.async_get_device_by_identifier((DOMAIN, identifier), entry.entry_id)
+        assert device is not None
+        assert device.via_device_id == dongle.id
+
+    # A failed dongle read leaves the dongle out of the inventory; the link is kept.
+    entry.runtime_data.data[DONGLE_IDENTIFIER] = {}
+    integration._register_devices(registry, entry)
+    inverter = registry.async_get_device_by_identifier((DOMAIN, "INV-1"), entry.entry_id)
+    assert inverter is not None
+    assert inverter.via_device_id == dongle.id
 
 
 def test_register_devices_labels_indexed_sub_meter() -> None:
@@ -184,6 +238,8 @@ def test_register_devices_labels_indexed_sub_meter() -> None:
 
     calls = [call.kwargs for call in registry.async_get_or_create.call_args_list]
     assert [item["name"] for item in calls] == ["Energy meter", "EASTRON SEM3-M-2L-CT2"]
+    # Without a dongle device (V1) there is nothing to link through.
+    assert [item["via_device_id"] for item in calls] == [UNDEFINED, UNDEFINED]
     assert calls[0]["serial_number"] is None
     assert calls[1]["serial_number"] == "INV_sub1"
     assert calls[1]["model"] == "EASTRON SEM3-M-2L-CT2"
