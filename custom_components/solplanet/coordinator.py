@@ -25,6 +25,8 @@ from .client import (
     BatteryWorkModes,
     GetBatteryInfoResponse,
     GetInverterDataResponse,
+    GetInverterInfoItemResponse,
+    GetMeterInfoResponse,
     InvalidBatterySocRangeError,
     ScheduleSlot,
     format_battery_config,
@@ -151,6 +153,8 @@ type SolplanetConfigEntry = ConfigEntry[SolplanetRuntimeData]
 
 class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
     """Base coordinator for one Solplanet endpoint family."""
+
+    config_entry: SolplanetConfigEntry
 
     def __init__(
         self,
@@ -715,7 +719,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
             }
         }
 
-    async def _async_update_inverter_metadata(self, inverter_info: list[Any]) -> None:
+    async def _async_update_inverter_metadata(self, inverter_info: list[GetInverterInfoItemResponse]) -> None:
         """Refresh inverter inventory and configuration."""
         previous = self.runtime.data[INVERTER_IDENTIFIER]
         power_on: bool | None = None
@@ -749,7 +753,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         self.runtime.data[INVERTER_IDENTIFIER] = updated
 
-    async def _async_update_battery_metadata(self, inverter_info: list[Any]) -> None:
+    async def _async_update_battery_metadata(self, inverter_info: list[GetInverterInfoItemResponse]) -> None:
         """Refresh battery inventory, schedule, and configuration."""
         if self.api.version != "v2":
             self.runtime.data[BATTERY_IDENTIFIER] = {}
@@ -826,7 +830,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         self.runtime.data[BATTERY_IDENTIFIER] = updated
 
-    async def _async_update_meter_metadata(self, inverter_info: list[Any]) -> None:
+    async def _async_update_meter_metadata(self, inverter_info: list[GetInverterInfoItemResponse]) -> None:
         """Refresh meter inventory and its power-limit configuration."""
         previous = self.runtime.data[METER_IDENTIFIER]
 
@@ -884,7 +888,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
     async def _async_update_legacy_meter_metadata(
         self,
-        inverter_info: list[Any],
+        inverter_info: list[GetInverterInfoItemResponse],
         previous: dict[str, dict[str, Any]],
     ) -> None:
         """Refresh V1 or fallback V2 meter metadata, including a secondary meter."""
@@ -920,7 +924,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     async def _build_legacy_meter_entry(
         self,
         meter_id: str,
-        info: Any,
+        info: GetMeterInfoResponse,
         previous_entry: dict[str, Any] | None,
         *,
         submeter_index: int | None,
@@ -1016,7 +1020,7 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
             raise last_error or RuntimeError("No inverter data returned")
 
     async def _async_add_grid_status(
-        self, data: GetInverterDataResponse, info: Any
+        self, data: GetInverterDataResponse, info: GetInverterInfoItemResponse | None
     ) -> GetInverterDataResponse:
         """Read grid connection status when V2 JSON omits it."""
         address = getattr(info, "add", None)

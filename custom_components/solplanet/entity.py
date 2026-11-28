@@ -8,7 +8,7 @@ from typing import Any, cast, override
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity import Entity, EntityDescription
+from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, INVERTER_IDENTIFIER
@@ -43,7 +43,10 @@ def get_entity_unique_id(description: SolplanetEntityDescription, device_id: str
 
 
 def should_create_entity(
-    coordinator: Any, platform: str, description: SolplanetEntityDescription, device_id: str
+    coordinator: SolplanetDataUpdateCoordinator,
+    platform: str,
+    description: SolplanetEntityDescription,
+    device_id: str,
 ) -> bool:
     """Return whether an entity backed by an optional value should be created.
 
@@ -69,7 +72,7 @@ def should_create_entity(
     return value is not None
 
 
-class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator], Entity):
+class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator]):
     """Base class for Solplanet entities backed by the coordinator.
 
     Notes:
@@ -164,17 +167,6 @@ class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator], Entity)
             data = data * self.entity_description.data_field_value_multiply
 
         return cast(float | int | str | None, data)
-
-    def has_value_in_response(self) -> bool:
-        """Return if entity has a non-None value in the latest coordinator payload.
-
-        Note: avoid using this to decide whether to add entities. If the inverter is slow/sleeping
-        at startup, entities would never be created.
-        """
-        try:
-            return self._get_value_from_coordinator() is not None
-        except InverterInSleepModeError:
-            return False
 
     @property
     @override

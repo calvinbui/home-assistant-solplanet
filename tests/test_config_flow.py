@@ -805,7 +805,6 @@ async def test_config_entry_setup_registers_real_platform_entities(hass) -> None
         unique_id="dongle-1",
     )
     entry.add_to_hass(hass)
-    hass.data.setdefault(DOMAIN, {})
 
     legacy_registry_entry = er.async_get(hass).async_get_or_create(
         "sensor",

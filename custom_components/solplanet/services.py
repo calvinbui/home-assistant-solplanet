@@ -5,18 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 import probatio
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .client import BatterySchedule, BatteryWorkModes, ScheduleSlot
 from .const import BATTERY_IDENTIFIER, DOMAIN, METER_IDENTIFIER
-from .coordinator import error_detail
+from .coordinator import SolplanetConfigEntry, SolplanetDataUpdateCoordinator, error_detail
 
 type ServiceTarget = Mapping[str, str | list[str]]
 type MeterPayload = dict[str, int]
-type MeterPayloadValidator = Callable[[object, MeterPayload], None]
+type MeterPayloadValidator = Callable[[SolplanetDataUpdateCoordinator, MeterPayload], None]
 
 
 def _coerce_schedule_int(value: object) -> int:
@@ -134,7 +134,14 @@ async def get_meter_isn_from_target(hass: HomeAssistant, target: ServiceTarget) 
     return list(isns)
 
 
-async def async_setup_services(hass: HomeAssistant) -> None:
+def _loaded_coordinators(hass: HomeAssistant) -> list[SolplanetDataUpdateCoordinator]:
+    """Return the controller coordinator of every loaded Solplanet config entry."""
+    entries: list[SolplanetConfigEntry] = hass.config_entries.async_loaded_entries(DOMAIN)
+    return [entry.runtime_data.coordinator for entry in entries]
+
+
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
     """Set up services for Solplanet integration."""
 
     async def replace_schedule_day(call: ServiceCall) -> None:
@@ -158,8 +165,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             ) from err
 
         processed = False
-        for runtime in hass.data[DOMAIN].values():
-            coordinator = runtime.coordinator
+        for coordinator in _loaded_coordinators(hass):
             if isn := next(
                 (identifier for identifier in isns if identifier in coordinator.data[BATTERY_IDENTIFIER]),
                 None,
@@ -215,8 +221,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
 
         processed = False
-        for runtime in hass.data[DOMAIN].values():
-            coordinator = runtime.coordinator
+        for coordinator in _loaded_coordinators(hass):
             for isn in isns:
                 if isn in coordinator.data[BATTERY_IDENTIFIER]:
                     await coordinator.set_battery_config(isn, mode=mode, soc_min=soc_min, soc_max=soc_max)
@@ -242,8 +247,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         processed = False
         for isn in isns:
-            for runtime in hass.data[DOMAIN].values():
-                coordinator = runtime.coordinator
+            for coordinator in _loaded_coordinators(hass):
                 if isn in coordinator.data[BATTERY_IDENTIFIER]:
                     try:
                         # Get current schedule; "slots" may be absent if the schedule fetch
@@ -315,8 +319,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         processed = False
         for isn in isns:
-            for runtime in hass.data[DOMAIN].values():
-                coordinator = runtime.coordinator
+            for coordinator in _loaded_coordinators(hass):
                 if isn in coordinator.data[BATTERY_IDENTIFIER]:
                     schedule_data = coordinator.data[BATTERY_IDENTIFIER][isn].get("schedule") or {}
                     current_schedule = schedule_data.get("slots") or {}
@@ -356,8 +359,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         processed = False
         for meter_isn in meter_isns:
-            for runtime in hass.data.get(DOMAIN, {}).values():
-                coordinator = runtime.coordinator
+            for coordinator in _loaded_coordinators(hass):
                 if meter_isn in coordinator.data.get(METER_IDENTIFIER, {}):
                     if validator is not None:
                         validator(coordinator, payload)
@@ -405,13 +407,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 )
             payload["targetPer"] = int(call.data["targetPer"])
 
-        def _validate_power_limits(coordinator: object, payload: MeterPayload) -> None:
-            max_rate = 10000
-            if hasattr(coordinator, "get_max_inverter_rate_w"):
-                try:
-                    max_rate = int(coordinator.get_max_inverter_rate_w())
-                except Exception:  # noqa: BLE001
-                    max_rate = 10000
+        def _validate_power_limits(
+            coordinator: SolplanetDataUpdateCoordinator, payload: MeterPayload
+        ) -> None:
+            max_rate = coordinator.get_max_inverter_rate_w()
 
             # If using absolute W targets, constrain to inverter rated power.
             if payload.get("limitType") == 0:

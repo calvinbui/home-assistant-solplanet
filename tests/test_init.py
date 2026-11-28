@@ -41,7 +41,6 @@ def _entry(*, interval: int = 60) -> SimpleNamespace:
 def _hass() -> SimpleNamespace:
     """Return the Home Assistant surface used by integration setup."""
     return SimpleNamespace(
-        data={DOMAIN: {}},
         config_entries=SimpleNamespace(
             async_forward_entry_setups=AsyncMock(),
             async_unload_platforms=AsyncMock(),
@@ -301,13 +300,12 @@ async def test_manual_device_removal_requires_a_stale_solplanet_identifier() -> 
 
 @pytest.mark.asyncio
 async def test_async_setup_registers_services() -> None:
-    """YAML setup initializes domain storage and registers services."""
-    hass = SimpleNamespace(data={})
-    with patch.object(integration, "async_setup_services", AsyncMock()) as setup_services:
+    """Integration setup registers services without touching hass.data."""
+    hass = SimpleNamespace()
+    with patch.object(integration, "async_setup_services", Mock()) as setup_services:
         assert await integration.async_setup(hass, {}) is True
 
-    assert hass.data[DOMAIN] == {}
-    setup_services.assert_awaited_once_with(hass)
+    setup_services.assert_called_once_with(hass)
 
 
 @pytest.mark.asyncio
@@ -378,7 +376,6 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
     assert inverter_factory.call_args.args[3].total_seconds() == MIN_INTERVAL
     assert isinstance(entry.runtime_data, SolplanetRuntimeData)
     assert entry.runtime_data.metadata_coordinator is metadata
-    assert hass.data[DOMAIN][entry.entry_id] is entry.runtime_data
     entry.async_on_unload.assert_called_once_with("remove-listener")
     listener = metadata.async_add_listener.call_args.args[0]
     assert registry.entries_for_config_entry.call_count == 1
@@ -450,18 +447,15 @@ async def test_setup_entry_translates_detection_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unload_entry_removes_runtime_only_after_success() -> None:
-    """Runtime data remains available when a platform refuses to unload."""
+async def test_unload_entry_returns_platform_unload_result() -> None:
+    """Unloading reports whether every platform unloaded."""
     hass = _hass()
     entry = _entry()
-    runtime = object()
-    hass.data[DOMAIN][entry.entry_id] = runtime
     hass.config_entries.async_unload_platforms.side_effect = [False, True]
 
     assert await integration.async_unload_entry(hass, entry) is False
-    assert hass.data[DOMAIN][entry.entry_id] is runtime
     assert await integration.async_unload_entry(hass, entry) is True
-    assert entry.entry_id not in hass.data[DOMAIN]
+    hass.config_entries.async_unload_platforms.assert_awaited_with(entry, integration.PLATFORMS)
 
 
 @pytest.mark.asyncio
