@@ -27,6 +27,7 @@ The exact entities available depend on your inverter, battery, meter, dongle, an
 ## Reference
 
 - [Entities and Actions](Entities-and-Actions): understand the devices, entities, and actions we provide.
+- [Supported Devices](Supported-Devices): check which dongles, inverters, batteries, and meters work, and what is not supported.
 
 ## Help And Advanced Use
 
