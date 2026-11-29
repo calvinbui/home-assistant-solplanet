@@ -25,7 +25,6 @@ These combinations have been reported by users of this integration. The list is 
 | --- | --- | --- | --- |
 | ASW08kH-T2 | Ai-HB G2 series | | Battery schedule actions tested on real hardware |
 | ASW010K-SH | | EASTRON SEM1-M-2L-Grid | A second EASTRON SEM1-M-2L-PV meter is discovered without readings; see [Not Supported](#not-supported) |
-| ASW10kH-T3 (three-phase) | | EASTRON SEM3-M-2L-CT1 (Grid) | |
 
 If your system works and is not listed, or does not work, please [open an issue](https://github.com/calvinbui/home-assistant-solplanet/issues) with your inverter, battery, meter, and dongle models and the integration's diagnostics download.
 
