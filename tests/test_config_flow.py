@@ -153,11 +153,14 @@ async def test_validate_input_v2_identity_fallbacks(
     assert result["mac_addresses"] == {expected_mac}
 
 
-async def test_validate_input_falls_back_to_inverter_or_host(hass, user_input) -> None:
-    """An unavailable dongle lookup falls back through inverter serial to host."""
+@pytest.mark.parametrize(
+    "dongle_reply", [RuntimeError("offline"), {"psn": " ", "ethmac": "00:00:00:00:00:00"}]
+)
+async def test_validate_input_falls_back_to_inverter(hass, user_input, dongle_reply) -> None:
+    """An unavailable dongle lookup falls back to the inverter serial."""
     api = SimpleNamespace(
         version="v2",
-        client=SimpleNamespace(get=AsyncMock(side_effect=RuntimeError("offline"))),
+        client=SimpleNamespace(get=AsyncMock(side_effect=[dongle_reply])),
         get_inverter_info=AsyncMock(return_value=SimpleNamespace(inv=[SimpleNamespace(isn="INV-1")])),
     )
     with (
@@ -175,22 +178,45 @@ async def test_validate_input_falls_back_to_inverter_or_host(hass, user_input) -
         "inverter_count": 1,
     }
 
-    api.version = "v1"
-    api.get_inverter_info.return_value = SimpleNamespace(inv=[])
-    with (
-        patch("custom_components.solplanet.config_flow.SolplanetClient"),
-        patch(
-            "custom_components.solplanet.config_flow.SolplanetApiAdapter.create",
-            AsyncMock(return_value=api),
+
+@pytest.mark.parametrize("inventory", [[], [SimpleNamespace(isn=None)], [SimpleNamespace(isn=" ")]])
+async def test_user_retries_when_hardware_identity_is_missing(hass, user_input, inventory) -> None:
+    """The same flow can retry without leaving a host-based entry behind."""
+    api = SimpleNamespace(
+        version="v1",
+        get_inverter_info=AsyncMock(
+            side_effect=[SimpleNamespace(inv=inventory), SimpleNamespace(inv=[SimpleNamespace(isn="INV-1")])]
         ),
+    )
+    with (
+        patch("custom_components.solplanet.config_flow.SolplanetApiAdapter.create", return_value=api),
+        patch.object(integration, "async_setup_entry", return_value=True),
     ):
-        result = await validate_input(hass, user_input)
-    assert result == {
-        "title": "inverter.local",
-        "unique_id": "inverter.local",
-        "mac_addresses": set(),
-        "inverter_count": 0,
-    }
+        form = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}, data=user_input
+        )
+        assert form["errors"] == {"base": "cannot_connect"}
+        assert not hass.config_entries.async_entries(DOMAIN)
+        result = await hass.config_entries.flow.async_configure(form["flow_id"], user_input)
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id == "INV-1"
+
+
+@pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_DHCP])
+async def test_new_setup_does_not_duplicate_legacy_entry_at_same_host(hass, source) -> None:
+    host = "192.0.2.20"
+    entry = _entry(host=host, unique_id=host)
+    entry.add_to_hass(hass)
+    info = {"title": host, "unique_id": "INV-1", "mac_addresses": set(), "inverter_count": 1}
+    with patch("custom_components.solplanet.config_flow.validate_input", return_value=info):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": source},
+            data=_dhcp_info(ip=host) if source == config_entries.SOURCE_DHCP else {CONF_HOST: host},
+        )
+    assert result["reason"] == "already_configured"
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
 
 
 async def test_validate_input_wraps_connection_errors(hass, user_input) -> None:
@@ -204,6 +230,28 @@ async def test_validate_input_wraps_connection_errors(hass, user_input) -> None:
         pytest.raises(CannotConnect),
     ):
         await validate_input(hass, user_input)
+
+
+@pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_DHCP])
+async def test_verified_legacy_entry_is_reused_at_new_address(hass, source) -> None:
+    entry = _entry(host="192.0.2.10", unique_id="192.0.2.10")
+    entry.add_to_hass(hass)
+    dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "INV-1")})
+    info = {"title": "INV-1", "unique_id": "INV-1", "mac_addresses": set(), "inverter_count": 1}
+    with (
+        patch("custom_components.solplanet.config_flow.validate_input", return_value=info),
+        patch.object(integration, "async_setup_entry", return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": source},
+            data=_dhcp_info() if source == config_entries.SOURCE_DHCP else {CONF_HOST: "192.0.2.20"},
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "already_configured"
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert entry.unique_id == "INV-1"
+    assert entry.data[CONF_HOST] == "192.0.2.20"
 
 
 async def test_user_flow_success_and_duplicate_update(hass, user_input) -> None:

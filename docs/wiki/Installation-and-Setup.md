@@ -46,6 +46,8 @@ To add the integration manually:
 4. Enter the dongle IP address or hostname without `http://`, `https://`, or a port number.
 5. Submit the form and wait for the first update to finish.
 
+Setup reads a serial number or MAC address to recognise the same system if its IP changes. If the dongle is reachable but has not reported any hardware identity yet, wait for it to finish starting and submit the form again. For an existing installation whose address has changed, use **Reconfigure** on its entry.
+
 We automatically try the supported HTTPS and HTTP connection methods. When setup succeeds, we create devices for the inverter and any batteries, meters, or dongles that the system reports. The integration checks the device inventory hourly, so newly reported devices and newly exposed entities can appear without restarting Home Assistant. Devices confirmed absent from a successful inventory are removed from this config entry; devices omitted by an uncertain dongle or meter response are preserved.
 
 The integration registers the dongle's available network MAC addresses with Home Assistant. Later DHCP discovery can therefore recognize the same configured system: a changed literal IP address is updated and the integration reloads automatically, while a hostname you entered is preserved.

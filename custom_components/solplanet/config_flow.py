@@ -65,13 +65,13 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
             wlanmac = dongle.get("wlanmac")
             normalized_ethmac = normalize_mac_address(ethmac)
             normalized_wlanmac = normalize_mac_address(wlanmac)
-            unique_id = dongle.get("psn") or (
-                ethmac
-                if normalized_ethmac is not None
-                else wlanmac
-                if normalized_wlanmac is not None
-                else None
-            )
+            psn = dongle.get("psn")
+            if isinstance(psn, str) and psn.strip():
+                unique_id = psn
+            elif normalized_ethmac is not None:
+                unique_id = ethmac
+            elif normalized_wlanmac is not None:
+                unique_id = wlanmac
             mac_addresses = {
                 mac_address
                 for mac_address in (normalized_ethmac, normalized_wlanmac)
@@ -83,11 +83,12 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
 
     # Fallback: inverter serial
     if not unique_id:
-        try:
-            unique_id = inverter_info.inv[0].isn  # stable serial
-            title = inverter_info.inv[0].isn or title
-        except Exception:  # noqa: BLE001
-            unique_id = data[CONF_HOST]
+        unique_id = next(
+            (inv.isn for inv in inverter_info.inv if isinstance(inv.isn, str) and inv.isn.strip()), None
+        )
+        if unique_id is None:
+            raise CannotConnect
+        title = unique_id
 
     return {
         "title": title,
@@ -141,6 +142,13 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
             not expected_identifiers.isdisjoint(device.identifiers)
             for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), entry.entry_id)
         )
+
+    def _legacy_entry_for_identity(self, unique_id: str) -> SolplanetConfigEntry | None:
+        """Find an older host-based entry by the hardware it already registered."""
+        for entry in self._async_current_entries():
+            if entry.unique_id == entry.data[CONF_HOST] and self._entry_owns_identity(entry, unique_id):
+                return entry
+        return None
 
     @staticmethod
     @override
@@ -224,7 +232,9 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cannot_connect")
 
         existing_entry = await self.async_set_unique_id(unique_id)
-        existing_entry = existing_entry or self._entry_for_mac(mac)
+        existing_entry = (
+            existing_entry or self._entry_for_mac(mac) or self._legacy_entry_for_identity(unique_id)
+        )
         if existing_entry is not None:
             updates = {CONF_MAC: mac}
             existing_host = existing_entry.data.get(CONF_HOST)
@@ -242,6 +252,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                 reload_even_if_entry_is_unchanged=False,
             )
 
+        self._async_abort_entries_match({CONF_HOST: host})
         self._discovered_data = {**data, CONF_MAC: mac}
         self._discovered_title = info["title"]
         self.context["title_placeholders"] = {"name": self._discovered_title}
@@ -280,6 +291,19 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(info["unique_id"], raise_on_progress=False)
                 # If already configured, update the host and abort instead of creating a new entry.
                 self._abort_if_unique_id_configured(updates={CONF_HOST: user_input[CONF_HOST]})
+                if legacy := self._legacy_entry_for_identity(info["unique_id"]):
+                    return self.async_update_reload_and_abort(
+                        legacy,
+                        unique_id=info["unique_id"],
+                        data_updates=user_input,
+                        title=user_input[CONF_HOST]
+                        if legacy.title == legacy.data[CONF_HOST]
+                        else legacy.title,
+                        reason="already_configured",
+                    )
+                # An older entry at this address may still have a host-based ID.
+                # Reconfigure can upgrade it after verifying device ownership.
+                self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST]})
                 return self.async_create_entry(title=info["title"], data=user_input)
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
