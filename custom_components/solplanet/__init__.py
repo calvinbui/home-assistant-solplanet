@@ -149,10 +149,24 @@ def _register_devices(
             dongle.get("wlanmac"),
             configured_mac if dongle_id == first_dongle_id else None,
         )
+        identifiers = {(DOMAIN, f"{DONGLE_IDENTIFIER}_{dongle_id}")}
+        # Earlier releases assigned the dongle MAC to the inverter when the first
+        # V2 dongle read failed. HA may already have merged both identifiers on
+        # that device. Keep the inverter's registry ID and release the dongle identity.
+        for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+            if any(
+                identifier[0] == DOMAIN and _device_type_from_identifier(identifier) == INVERTER_IDENTIFIER
+                for identifier in device.identifiers
+            ) and (device.connections & connections or device.identifiers & identifiers):
+                device_registry.async_update_device(
+                    device.id,
+                    new_connections=device.connections - connections,
+                    new_identifiers=device.identifiers - identifiers,
+                )
         dongle_device = device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             connections=connections,
-            identifiers={(DOMAIN, f"{DONGLE_IDENTIFIER}_{dongle_id}")},
+            identifiers=identifiers,
             name=dongle.get("nam") or "Solplanet Dongle",
             manufacturer=dongle.get("brd") or dongle.get("muf") or MANUFACTURER,
             model=dongle.get("mod") or dongle.get("hw") or "Dongle",
@@ -166,7 +180,9 @@ def _register_devices(
     for inverter_id, inverter_entry in data[INVERTER_IDENTIFIER].items():
         inverter_info = inverter_entry["info"]
         connections = _network_mac_connections(
-            configured_mac if first_dongle_id is None and inverter_id == first_inverter_id else None
+            configured_mac
+            if inverter_id == first_inverter_id and entry.runtime_data.api.version == "v1"
+            else None
         )
         device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
