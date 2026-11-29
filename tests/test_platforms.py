@@ -88,6 +88,7 @@ async def test_button_descriptions_actions_setup_and_discovery() -> None:
     coordinator.dongle_sync_time.assert_awaited_once_with()
 
     entity = button.SolplanetButton(descriptions[1], "dongle-1", coordinator)
+    assert entity.device_class is button.ButtonDeviceClass.RESTART
     assert entity._set_native_value() is None
     await entity.async_press()
     coordinator.dongle_reboot.assert_awaited_once_with()
@@ -120,6 +121,8 @@ async def test_number_catalog_values_callbacks_and_capabilities() -> None:
     await soc_entity.async_set_native_value(82.9)
     coordinator.set_battery_config.assert_awaited_once_with("bat-1", soc_max=82)
     soc_min = next(item for item in descriptions if item.key.endswith("soc_min"))
+    assert schedule_power.device_class is number.NumberDeviceClass.POWER
+    assert soc.device_class is soc_min.device_class is number.NumberDeviceClass.BATTERY
     await number.SolplanetNumber(soc_min, "bat-1", coordinator).async_set_native_value(12)
     coordinator.set_battery_config.assert_awaited_with("bat-1", soc_min=12)
 

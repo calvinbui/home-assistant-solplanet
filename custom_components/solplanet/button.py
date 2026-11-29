@@ -7,7 +7,7 @@ from collections import abc
 from dataclasses import dataclass
 from typing import Any, override
 
-from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.components.button import ButtonDeviceClass, ButtonEntity, ButtonEntityDescription
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -63,6 +63,7 @@ def create_dongle_entities_description(
         SolplanetButtonEntityDescription(
             key=f"{dongle_id}_reboot",
             translation_key="reboot",
+            device_class=ButtonDeviceClass.RESTART,
             entity_category=EntityCategory.CONFIG,
             data_field_device_type=DONGLE_IDENTIFIER,
             data_field_data_type="data",
