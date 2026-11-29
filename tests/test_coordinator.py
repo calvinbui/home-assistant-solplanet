@@ -194,6 +194,13 @@ async def test_single_device_failure_is_logged_once_and_once_on_recovery(caplog)
         await coordinator.async_refresh()
         assert sum("is available again" in message for message in device_messages()) == 1
 
+        api.get_inverter_data.side_effect = [{"pac": 8}, offline, {"pac": 9}]
+        await coordinator.async_refresh()
+        assert device_messages()[-1] == "Solplanet inverter inv-2 is unavailable: offline"
+        del runtime.data[INVERTER_IDENTIFIER]["inv-2"]
+        await coordinator.async_refresh()
+        assert sum("is available again" in message for message in device_messages()) == 1
+
 
 @pytest.mark.asyncio
 async def test_inverter_backoff_after_three_full_failures_and_recovers() -> None:
