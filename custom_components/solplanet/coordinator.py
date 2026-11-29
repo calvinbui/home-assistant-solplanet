@@ -174,6 +174,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         self._failed_update_count = 0
         self._source_name = name
         self.failed_device_ids: set[str] = set()
+        self._logged_unavailable_device_ids: set[str] = set()
 
         super().__init__(
             hass,
@@ -235,6 +236,27 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
     async def _async_update_runtime_data(self) -> None:
         """Update this endpoint family's section of the shared cache."""
         raise NotImplementedError
+
+    def _set_failed_devices(self, failures: dict[str, Exception], successful_ids: set[str]) -> None:
+        """Record the devices that failed this update and log each change once.
+
+        A device that stops answering while its peers update is logged once, and once more when it
+        answers again. When every device fails, the update itself fails and Home
+        Assistant logs that instead.
+        """
+        self.failed_device_ids = set(failures)
+        if failures and not successful_ids:
+            self._logged_unavailable_device_ids.intersection_update(failures)
+            return
+
+        for device_id, err in failures.items():
+            if device_id not in self._logged_unavailable_device_ids:
+                _LOGGER.info(
+                    "Solplanet %s %s is unavailable: %s", self._source_name, device_id, error_detail(err)
+                )
+        for device_id in self._logged_unavailable_device_ids & successful_ids:
+            _LOGGER.info("Solplanet %s %s is available again", self._source_name, device_id)
+        self._logged_unavailable_device_ids = set(failures)
 
     async def set_inverter_power(self, on: bool) -> None:
         """Set inverter power (offset 200). 1=on, 0=off."""
@@ -989,9 +1011,7 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
     async def _async_update_runtime_data(self) -> None:
         """Refresh live telemetry for all discovered inverters."""
         entries = self.runtime.data[INVERTER_IDENTIFIER]
-        successful_updates = 0
-        failed_device_ids: set[str] = set()
-        last_error: Exception | None = None
+        failures: dict[str, Exception] = {}
 
         for inverter_id, entry in entries.items():
             try:
@@ -1004,20 +1024,17 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
                     data = await self._async_add_grid_status(data, entry.get("info"))
                 entry["data"] = data
             except Exception as err:
-                failed_device_ids.add(inverter_id)
-                last_error = err
+                failures[inverter_id] = err
                 _LOGGER.debug(
                     "Failed fetching inverter data for %s: %s",
                     inverter_id,
                     err,
                     exc_info=True,
                 )
-            else:
-                successful_updates += 1
-
-        self.failed_device_ids = failed_device_ids
-        if entries and successful_updates == 0:
-            raise last_error or RuntimeError("No inverter data returned")
+        successful_ids = entries.keys() - failures.keys()
+        self._set_failed_devices(failures, successful_ids)
+        if failures and not successful_ids:
+            raise next(reversed(failures.values()))
 
     async def _async_add_grid_status(
         self, data: GetInverterDataResponse, info: GetInverterInfoItemResponse | None
@@ -1085,10 +1102,8 @@ class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):
     async def _async_update_runtime_data(self) -> None:
         """Refresh live telemetry for all discovered batteries."""
         entries = self.runtime.data[BATTERY_IDENTIFIER]
-        successful_updates = 0
         zero_filled_updates = 0
-        failed_device_ids: set[str] = set()
-        last_error: Exception | None = None
+        failures: dict[str, Exception] = {}
 
         for battery_id, entry in entries.items():
             try:
@@ -1120,19 +1135,16 @@ class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):
                     )
                 entry["data"] = data
             except Exception as err:
-                failed_device_ids.add(battery_id)
-                last_error = err
+                failures[battery_id] = err
                 _LOGGER.debug(
                     "Failed fetching battery data for %s: %s",
                     battery_id,
                     err,
                     exc_info=True,
                 )
-            else:
-                successful_updates += 1
-
-        self.failed_device_ids = failed_device_ids
-        if successful_updates:
+        successful_ids = entries.keys() - failures.keys()
+        self._set_failed_devices(failures, successful_ids)
+        if len(successful_ids) > zero_filled_updates:
             if self._zero_filled_update_count:
                 self._zero_filled_update_count = 0
                 self.update_interval = self._default_interval
@@ -1144,8 +1156,8 @@ class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):
                 self.update_interval = self._error_interval
             return
 
-        if entries and successful_updates == 0:
-            raise last_error or RuntimeError("No battery data returned")
+        if failures:
+            raise next(reversed(failures.values()))
 
 
 class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
@@ -1182,30 +1194,25 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
                 app_meter_ids[0],
             )
             entries[target_id]["app_data"] = response.get("payload") or {}
+            self._set_failed_devices({}, {target_id})
             return
 
-        if not entries:
-            return
-
-        successful_updates = 0
-        failed_device_ids: set[str] = set()
-        last_error: Exception | None = None
+        failures: dict[str, Exception] = {}
         for meter_id, entry in entries.items():
             try:
                 data = await self.api.get_meter_data(submeter=entry.get("submeter_index"))
                 if self.api.version == "v2" and not _legacy_meter_payload_looks_valid(data):
                     raise RuntimeError("legacy meter returned an empty or zero-filled payload")
             except Exception as err:
-                failed_device_ids.add(meter_id)
-                last_error = err
+                failures[meter_id] = err
                 _LOGGER.debug("Failed fetching meter data for %s: %s", meter_id, err, exc_info=True)
             else:
                 entry["data"] = data
-                successful_updates += 1
 
-        self.failed_device_ids = failed_device_ids
-        if successful_updates == 0:
-            raise last_error or RuntimeError("No meter data returned")
+        successful_ids = entries.keys() - failures.keys()
+        self._set_failed_devices(failures, successful_ids)
+        if failures and not successful_ids:
+            raise next(reversed(failures.values()))
 
 
 class SolplanetDongleUpdateCoordinator(SolplanetDataUpdateCoordinator):
