@@ -21,7 +21,7 @@ The integration has five pollers. Updating any one entity refreshes its whole po
 | --- | --- | --- |
 | Inverter | Live inverter readings | Inverter **Power** |
 | Battery | Live battery readings | **Battery state of charge** |
-| Meter | Live meter readings | **Meter power** on V2, **Grid power** on V1 |
+| Meter | Live meter readings | Select whichever main-meter sensor your system exposes: **Meter power** for the V2 app endpoint, or **Grid power** for the legacy endpoint on V1 and some V2 dongles |
 | Dongle | Dongle warnings | Dongle **Warnings** |
 | Settings | Device inventory, work mode, SOC limits, schedule, power-limit settings, and switches | Battery **Work mode**, or the meter **Power limit control** sensor |
 
