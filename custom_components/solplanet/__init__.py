@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
 
 import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.device_registry as dr
+import homeassistant.helpers.issue_registry as ir
 from homeassistant.const import CONF_HOST, CONF_MAC, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -21,17 +21,16 @@ from .const import (
     BATTERY_MODEL_NAMES,
     CONF_INTERVAL,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
-    DEFAULT_INTERVAL,
+    CUSTOM_POLLING_URL,
     DOMAIN,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
     MANUFACTURER,
-    MAX_INTERVAL,
     METER_IDENTIFIER,
     METER_MODEL_NAMES,
-    MIN_INTERVAL,
 )
 from .coordinator import (
+    LIVE_UPDATE_INTERVAL,
     SolplanetBatteryUpdateCoordinator,
     SolplanetConfigEntry,
     SolplanetDongleUpdateCoordinator,
@@ -325,14 +324,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
     runtime.metadata_coordinator = coordinator
     await coordinator.async_config_entry_first_refresh()
 
-    configured_interval = int(entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL))
-    live_interval = timedelta(seconds=max(MIN_INTERVAL, min(configured_interval, MAX_INTERVAL)))
-
     runtime.inverter_coordinator = SolplanetInverterUpdateCoordinator(
         hass,
         runtime,
         entry,
-        live_interval,
+        LIVE_UPDATE_INTERVAL,
     )
     await runtime.inverter_coordinator.async_refresh()
 
@@ -340,7 +336,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
         hass,
         runtime,
         entry,
-        live_interval,
+        LIVE_UPDATE_INTERVAL,
     )
     await runtime.battery_coordinator.async_refresh()
 
@@ -348,7 +344,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
         hass,
         runtime,
         entry,
-        live_interval,
+        LIVE_UPDATE_INTERVAL,
     )
     await runtime.meter_coordinator.async_refresh()
 
@@ -356,7 +352,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
         hass,
         runtime,
         entry,
-        live_interval,
+        LIVE_UPDATE_INTERVAL,
     )
     await runtime.dongle_coordinator.async_refresh()
 
@@ -395,18 +391,47 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: SolplanetConfig
         # This means the user has downgraded from a future version
         return False
 
-    if config_entry.version == 1 and config_entry.minor_version < 3:
-        # 1.3: the polling interval and the Modbus fallback toggle are not needed to
-        # connect, so they move from the entry data to its options.
+    if config_entry.version == 1 and config_entry.minor_version < 4:
         new_data = dict(config_entry.data)
-        new_options = {
-            CONF_INTERVAL: new_data.pop(CONF_INTERVAL, DEFAULT_INTERVAL),
-            CONF_MODBUS_TELEMETRY_FALLBACKS: new_data.pop(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
-            **config_entry.options,
-        }
-        hass.config_entries.async_update_entry(
-            config_entry, data=new_data, options=new_options, version=1, minor_version=3
+        new_options = dict(config_entry.options)
+        # 1.3: the Modbus fallback toggle is not needed to connect, so it is an option.
+        new_options.setdefault(
+            CONF_MODBUS_TELEMETRY_FALLBACKS,
+            new_data.pop(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
         )
-        _LOGGER.info("Entry %s migrated to version 1.3.", config_entry.entry_id)
+        # 1.4: live data is polled at a fixed interval, so the setting is dropped from
+        # wherever an earlier version kept it.
+        previous_interval = new_options.pop(CONF_INTERVAL, new_data.pop(CONF_INTERVAL, None))
+        hass.config_entries.async_update_entry(
+            config_entry, data=new_data, options=new_options, version=1, minor_version=4
+        )
+        _LOGGER.info("Entry %s migrated to version 1.4.", config_entry.entry_id)
+
+        if previous_interval is not None and previous_interval != LIVE_UPDATE_INTERVAL.total_seconds():
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                _polling_interval_issue_id(config_entry),
+                is_fixable=True,
+                is_persistent=True,
+                learn_more_url=CUSTOM_POLLING_URL,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="polling_interval_removed",
+                translation_placeholders={
+                    "name": config_entry.title,
+                    "interval": str(previous_interval),
+                    "url": CUSTOM_POLLING_URL,
+                },
+            )
 
     return True
+
+
+def _polling_interval_issue_id(entry: SolplanetConfigEntry) -> str:
+    """Return the repair issue ID telling a user their custom interval was removed."""
+    return f"polling_interval_removed_{entry.entry_id}"
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) -> None:
+    """Remove the repair issue that belongs to a deleted config entry."""
+    ir.async_delete_issue(hass, DOMAIN, _polling_interval_issue_id(entry))

@@ -23,6 +23,7 @@ The exact entities available depend on your inverter, battery, meter, dongle, an
 
 - [Battery Modes and Schedules](Battery-Modes-and-Schedules): choose a work mode and manage charge or discharge periods.
 - [Power Limit Control](Power-Limit-Control): control supported grid import and export behaviour.
+- [Custom Polling Interval](Custom-Polling-Interval): poll the dongle at a rate other than the built-in 60 seconds.
 
 ## Reference
 

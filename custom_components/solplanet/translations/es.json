@@ -40,13 +40,11 @@
     "step": {
       "init": {
         "title": "Configurar Solplanet",
-        "description": "Configura el sondeo de telemetría en vivo (10-3600 segundos). Los metadatos y la configuración del dispositivo se actualizan cada hora.",
+        "description": "Los datos en vivo se actualizan cada 60 segundos. Los metadatos y la configuración del dispositivo se actualizan cada hora.",
         "data": {
-          "interval": "Intervalo de actualización de datos en vivo (segundos)",
           "modbus_telemetry_fallbacks": "Activar alternativas de telemetría por Modbus"
         },
         "data_description": {
-          "interval": "Segundos entre actualizaciones de telemetría en vivo.",
           "modbus_telemetry_fallbacks": "Usar Modbus para leer los datos de los sensores que faltan."
         }
       }

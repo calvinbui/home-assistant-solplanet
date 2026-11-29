@@ -22,11 +22,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "Konfiguruj Solplanet",
-      "description": "Ustaw odpytywanie danych bieżących (10-3600 sekund). Metadane i ustawienia są odświeżane co godzinę.",
-        "data": {
-        "interval": "Interwał odświeżania danych bieżących (sekundy)"
-        }
+        "title": "Konfiguruj Solplanet"
       }
     }
   }

@@ -76,20 +76,21 @@ The dongle may continue connecting to Solplanet cloud services while we use its 
 
 Open **Settings > Devices & services > Solplanet** and select **Reconfigure** to change the dongle IP address or hostname. The integration connects to the new address and confirms that it belongs to the same Solplanet system before saving it.
 
-## Change The Update Interval And Other Options
+## Change The Options
 
 Open **Settings > Devices & services > Solplanet** and select **Configure**. The integration reloads when you save a change.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| Live data update interval (seconds) | 60 | Seconds between live telemetry updates. The allowed range is 10 to 3600 seconds. |
 | Enable Modbus telemetry fallbacks | Off | Reads missing live values, such as **Grid status**, over Modbus. See [Entities and Actions](Entities-and-Actions#inverter). |
 
-Live data is polled every 60 seconds until you change the interval. It is not asked for during setup.
+## How Often Data Updates
 
-This interval controls live inverter, battery, meter, and dongle-warning data. Device inventory, identity, network details, schedules, and other settings refresh separately every hour. Supported setting changes also request a metadata refresh so their entities can update without waiting for the next hourly cycle.
+The integration polls live inverter, battery, meter, and dongle-warning data every 60 seconds. Device inventory, identity, network details, schedules, and other settings refresh separately every hour. Supported setting changes also request a metadata refresh so their entities can update without waiting for the next hourly cycle.
 
-The integration serializes all requests to the dongle, so its live-data pollers and writes do not overlap. Short intervals still add load and can cause slow or failed updates. After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts; it returns to your configured interval after a successful update.
+The integration serializes all requests to the dongle, so its live-data pollers and writes do not overlap. After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts; it returns to 60 seconds after a successful update.
+
+These intervals are not settings. To poll at a different rate, see [Custom Polling Interval](Custom-Polling-Interval).
 
 ## Remove The Integration
 

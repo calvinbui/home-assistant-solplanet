@@ -95,6 +95,19 @@ def test_translation_catalogs_are_complete_and_placeholders_match() -> None:
                 assert set(re.findall(r"\{([^{}]+)\}", name)) == placeholders
 
 
+def test_repair_issue_translations_match_the_raised_placeholders() -> None:
+    """The removed-interval repair issue has a confirm step in both English catalogs."""
+    strings = _load_json(COMPONENT_DIR / "strings.json")["issues"]
+    english = _load_json(COMPONENT_DIR / "translations" / "en.json")["issues"]
+
+    assert english == strings
+    assert set(strings) == {"polling_interval_removed"}
+    issue = strings["polling_interval_removed"]
+    confirm = issue["fix_flow"]["step"]["confirm"]
+    assert confirm["title"] == issue["title"]
+    assert set(re.findall(r"\{([^{}]+)\}", confirm["description"])) == {"interval", "name", "url"}
+
+
 def test_exception_translation_catalogs_are_complete() -> None:
     """Every translated runtime exception is present in both English catalogs."""
     strings = _load_json(COMPONENT_DIR / "strings.json")["exceptions"]

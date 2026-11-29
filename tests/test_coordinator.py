@@ -26,9 +26,7 @@ from custom_components.solplanet.client import (
 )
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
-    CONF_INTERVAL,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
-    DEFAULT_INTERVAL,
     DOMAIN,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
@@ -51,10 +49,7 @@ from custom_components.solplanet.modbus import DataType
 
 def _entry(*, modbus_telemetry_fallbacks: bool = False) -> MockConfigEntry:
     return MockConfigEntry(
-        options={
-            CONF_INTERVAL: DEFAULT_INTERVAL,
-            CONF_MODBUS_TELEMETRY_FALLBACKS: modbus_telemetry_fallbacks,
-        },
+        options={CONF_MODBUS_TELEMETRY_FALLBACKS: modbus_telemetry_fallbacks},
         domain="solplanet",
     )
 
