@@ -75,6 +75,9 @@
     "dongle_operation_unsupported_v1": {
       "message": "Dongle operations are not supported with the V1 protocol."
     },
+    "invalid_action_target": {
+      "message": "{target} is not a valid target for this Solplanet action."
+    },
     "invalid_schedule": {
       "message": "The schedule is invalid: {error}"
     },

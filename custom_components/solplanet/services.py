@@ -70,79 +70,60 @@ def _build_target(call: ServiceCall) -> ServiceTarget:
     return target
 
 
-async def get_isn_from_target(hass: HomeAssistant, target: ServiceTarget) -> list[str]:
-    """Get ISNs from target entity_ids or device_ids."""
-    isns: set[str] = set()
-    prefix = f"{BATTERY_IDENTIFIER}_"
-    device_reg = dr.async_get(hass)
-
-    def _isn_from_device(device: dr.BaseDeviceEntry) -> str | None:
-        for identifier in device.identifiers:
-            if identifier[0] == DOMAIN and identifier[1].startswith(prefix):
-                return identifier[1].removeprefix(prefix)
-        return None
-
-    # Route entity lookups through the device registry
-    if "entity_id" in target:
-        entity_reg = er.async_get(hass)
-        entity_ids = target["entity_id"] if isinstance(target["entity_id"], list) else [target["entity_id"]]
-        for entity_id in entity_ids:
-            if (
-                (entry := entity_reg.async_get(entity_id))
-                and entry.device_id
-                and (device := device_reg.async_get(entry.device_id))
-                and (isn := _isn_from_device(device))
-            ):
-                isns.add(isn)
-
-    if "device_id" in target:
-        device_ids = target["device_id"] if isinstance(target["device_id"], list) else [target["device_id"]]
-        for device_id in device_ids:
-            if (device := device_reg.async_get(device_id)) and (isn := _isn_from_device(device)):
-                isns.add(isn)
-
-    return list(isns)
+def _invalid_target(target_id: str) -> ServiceValidationError:
+    """Explain which requested entity or device cannot receive this action."""
+    return ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="invalid_action_target",
+        translation_placeholders={"target": target_id},
+    )
 
 
-async def get_meter_isn_from_target(hass: HomeAssistant, target: ServiceTarget) -> list[str]:
-    """Get meter serial(s) from target entity_ids or device_ids."""
-    isns: set[str] = set()
-
-    prefix = f"{METER_IDENTIFIER}_"
-    device_reg = dr.async_get(hass)
-
-    if "entity_id" in target:
-        entity_reg = er.async_get(hass)
-        entity_ids = target["entity_id"] if isinstance(target["entity_id"], list) else [target["entity_id"]]
-        for entity_id in entity_ids:
-            if (
-                (entry := entity_reg.async_get(entity_id))
-                and entry.device_id
-                and (device := device_reg.async_get(entry.device_id))
-            ):
-                for identifier in device.identifiers:
-                    if identifier[0] == DOMAIN and identifier[1].startswith(prefix):
-                        isns.add(identifier[1].removeprefix(prefix))
-                        break
-
-    if "device_id" in target:
-        device_ids = target["device_id"] if isinstance(target["device_id"], list) else [target["device_id"]]
-        for device_id in device_ids:
-            if device := device_reg.async_get(device_id):
-                for identifier in device.identifiers:
-                    if identifier[0] != DOMAIN:
-                        continue
-                    # Device identifiers are created as f"{METER_IDENTIFIER}_{meter_isn}".
-                    if identifier[1].startswith(prefix):
-                        isns.add(identifier[1].removeprefix(prefix))
-
-    return list(isns)
-
-
-def _loaded_coordinators(hass: HomeAssistant) -> list[SolplanetDataUpdateCoordinator]:
-    """Return the controller coordinator of every loaded Solplanet config entry."""
+def _resolve_targets(
+    hass: HomeAssistant, target: ServiceTarget, device_type: str
+) -> list[tuple[SolplanetDataUpdateCoordinator, str]]:
+    """Resolve every requested device against its own loaded gateway before writing."""
     entries: list[SolplanetConfigEntry] = hass.config_entries.async_loaded_entries(DOMAIN)
-    return [entry.runtime_data.coordinator for entry in entries]
+    loaded = {entry.entry_id: entry.runtime_data.coordinator for entry in entries}
+    device_ids = target.get("device_id", [])
+    selected = dict.fromkeys([device_ids] if isinstance(device_ids, str) else device_ids)
+    entity_ids = target.get("entity_id", [])
+    for entity_id in [entity_ids] if isinstance(entity_ids, str) else entity_ids:
+        entity = er.async_get(hass).async_get(entity_id)
+        if entity is None or entity.device_id is None:
+            raise _invalid_target(entity_id)
+        selected[entity.device_id] = None
+
+    if not selected:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key=f"no_valid_{device_type}_targets"
+        )
+
+    resolved = []
+    prefix = f"{device_type}_"
+    for device_id in selected:
+        device = dr.async_get(hass).async_get(device_id)
+        if device is None:
+            raise _invalid_target(device_id)
+        identifiers = [
+            value.removeprefix(prefix)
+            for domain, value in device.identifiers
+            if domain == DOMAIN and value.startswith(prefix)
+        ]
+        if not identifiers:
+            raise _invalid_target(device_id)
+        coordinator = loaded.get(device.config_entry_id)
+        for isn in identifiers:
+            if coordinator is not None and isn in coordinator.data[device_type]:
+                resolved.append((coordinator, isn))
+                break
+        else:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key=f"{device_type}_coordinator_not_found",
+                translation_placeholders={"identifiers": ", ".join(sorted(identifiers))},
+            )
+    return resolved
 
 
 @callback
@@ -152,12 +133,8 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def replace_schedule_day(call: ServiceCall) -> None:
         """Replace every slot for one day in a single schedule write."""
         target = _build_target(call)
-        isns = await get_isn_from_target(hass, target)
-        if not isns:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="no_valid_battery_targets",
-            )
+        # Schedule writes address the gateway rather than an individual battery.
+        gateways = dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER))
 
         try:
             slots = [ScheduleSlot.from_dict(slot_data) for slot_data in call.data["slots"]]
@@ -169,34 +146,18 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
-        processed = False
-        for coordinator in _loaded_coordinators(hass):
-            if isn := next(
-                (identifier for identifier in isns if identifier in coordinator.data[BATTERY_IDENTIFIER]),
-                None,
-            ):
-                max_rate = coordinator.get_max_inverter_rate_w()
-                for power in (call.data.get("pin"), call.data.get("pout")):
-                    if power is not None and power > max_rate:
-                        raise ServiceValidationError(
-                            translation_domain=DOMAIN,
-                            translation_key="target_exceeds_rated_power",
-                            translation_placeholders={"max_rate": str(max_rate)},
-                        )
-                await coordinator.replace_battery_schedule_day(
-                    isn,
-                    call.data["day"],
-                    slots,
-                    pin=call.data.get("pin"),
-                    pout=call.data.get("pout"),
-                )
-                processed = True
-
-        if not processed:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="battery_coordinator_not_found",
-                translation_placeholders={"identifiers": ", ".join(sorted(isns))},
+        for coordinator in gateways:
+            max_rate = coordinator.get_max_inverter_rate_w()
+            for power in (call.data.get("pin"), call.data.get("pout")):
+                if power is not None and power > max_rate:
+                    raise ServiceValidationError(
+                        translation_domain=DOMAIN,
+                        translation_key="target_exceeds_rated_power",
+                        translation_placeholders={"max_rate": str(max_rate)},
+                    )
+        for coordinator, isn in gateways.items():
+            await coordinator.replace_battery_schedule_day(
+                isn, call.data["day"], slots, pin=call.data.get("pin"), pout=call.data.get("pout")
             )
 
     async def set_battery_config(call: ServiceCall) -> None:
@@ -218,37 +179,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
         mode = BatteryWorkModes.by_name(mode_name) if mode_name is not None else None
 
         target = _build_target(call)
-        isns = await get_isn_from_target(hass, target)
-        if not isns:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="no_valid_battery_targets",
-            )
-
-        processed = False
-        for coordinator in _loaded_coordinators(hass):
-            for isn in isns:
-                if isn in coordinator.data[BATTERY_IDENTIFIER]:
-                    await coordinator.set_battery_config(isn, mode=mode, soc_min=soc_min, soc_max=soc_max)
-                    processed = True
-
-        if not processed:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="battery_coordinator_not_found",
-                translation_placeholders={"identifiers": ", ".join(sorted(isns))},
-            )
+        for coordinator, isn in _resolve_targets(hass, target, BATTERY_IDENTIFIER):
+            await coordinator.set_battery_config(isn, mode=mode, soc_min=soc_min, soc_max=soc_max)
 
     async def set_schedule_slots(call: ServiceCall) -> None:
         """Handle set_schedule_slots service."""
         target = _build_target(call)
-
-        isns = await get_isn_from_target(hass, target)
-        if not isns:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="no_valid_battery_targets",
-            )
 
         day: str = call.data["day"]
         slot = ScheduleSlot(
@@ -277,31 +213,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 ) from err
             return {**slots, day: day_slots}
 
-        processed = False
-        for isn in isns:
-            for coordinator in _loaded_coordinators(hass):
-                if isn in coordinator.data[BATTERY_IDENTIFIER]:
-                    await coordinator.modify_battery_schedule(isn, add_slot)
-                    processed = True
-                    break
-
-        if not processed:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="battery_coordinator_not_found",
-                translation_placeholders={"identifiers": ", ".join(sorted(isns))},
-            )
+        for coordinator, isn in dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER)).items():
+            await coordinator.modify_battery_schedule(isn, add_slot)
 
     async def clear_schedule(call: ServiceCall) -> None:
         """Handle clear_schedule service."""
         target = _build_target(call)
-
-        isns = await get_isn_from_target(hass, target)
-        if not isns:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="no_valid_battery_targets",
-            )
 
         day: str = call.data["day"]
 
@@ -311,20 +228,8 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 return {schedule_day: [] for schedule_day in BatterySchedule.DAYS}
             return {**slots, day: []}
 
-        processed = False
-        for isn in isns:
-            for coordinator in _loaded_coordinators(hass):
-                if isn in coordinator.data[BATTERY_IDENTIFIER]:
-                    await coordinator.modify_battery_schedule(isn, clear_slots)
-                    processed = True
-                    break
-
-        if not processed:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="battery_coordinator_not_found",
-                translation_placeholders={"identifiers": ", ".join(sorted(isns))},
-            )
+        for coordinator, isn in dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER)).items():
+            await coordinator.modify_battery_schedule(isn, clear_slots)
 
     async def _apply_meter_payload(
         target: ServiceTarget,
@@ -334,32 +239,22 @@ def async_setup_services(hass: HomeAssistant) -> None:
         compatibility: bool = False,
     ) -> None:
         """Apply a meter payload to the targeted main meter device(s)."""
-        meter_isns = await get_meter_isn_from_target(hass, target)
-        if not meter_isns:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="no_valid_meter_targets",
-            )
-
-        processed = False
-        for meter_isn in meter_isns:
-            for coordinator in _loaded_coordinators(hass):
-                if meter_isn in coordinator.data.get(METER_IDENTIFIER, {}):
-                    if validator is not None:
-                        validator(coordinator, payload)
-                    if compatibility:
-                        await coordinator.set_compatibility_meter_power_limit(payload)
-                    else:
-                        await coordinator.set_meter_power_limit(payload)
-                    processed = True
-                    break
-
-        if not processed:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="meter_coordinator_not_found",
-                translation_placeholders={"identifiers": ", ".join(sorted(meter_isns))},
-            )
+        meters = _resolve_targets(hass, target, METER_IDENTIFIER)
+        for coordinator, isn in meters:
+            if coordinator.api.version != "v2":
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="meter_power_limit_unsupported_v1"
+                )
+            meter = coordinator.data[METER_IDENTIFIER][isn]
+            if meter.get("is_submeter") or ("app_info" in meter and "app_data" not in meter):
+                raise _invalid_target(isn)
+            if validator is not None:
+                validator(coordinator, payload)
+        for coordinator in dict(meters):
+            if compatibility:
+                await coordinator.set_compatibility_meter_power_limit(payload)
+            else:
+                await coordinator.set_meter_power_limit(payload)
 
     async def set_meter_limit_power(call: ServiceCall) -> None:
         """Configure meter power limit mode (ctrlType=0)."""

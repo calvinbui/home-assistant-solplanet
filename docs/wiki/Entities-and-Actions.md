@@ -87,7 +87,9 @@ Available actions are:
 | Disable power limit control | `solplanet.disable_meter_power_limit` | Return power-limit control to disabled |
 | Configure power limit control (404 compatibility) | `solplanet.set_compatibility_meter_power_limit` | A separate action for simpler percentage-based firmware; use only when the standard action returns HTTP 404 |
 
-For **Set Battery Configuration**, target the battery's **Work mode** entity. For schedule actions, target the battery's **Schedule Configured** entity. For every power-limit action, select the **main meter device** in the **Meter device** field. An inverter, battery, or dongle will be rejected. A sub-meter is not an independent control target and may send the same system-wide setting, so do not select one. **Configure power limit control (404 compatibility)** is a separate Home Assistant action; run it only when the standard **Limit power** action fails with HTTP 404.
+For **Set Battery Configuration**, target the battery's **Work mode** entity. For schedule actions, target the battery's **Schedule Configured** entity. For every power-limit action, select the **main meter device** in the **Meter device** field. These actions reject sub-meters because the power limit applies to the whole system. **Configure power limit control (404 compatibility)** is a separate Home Assistant action; run it only when the standard **Limit power** action fails with HTTP 404.
+
+When you select several targets, the action checks that every target belongs to a loaded Solplanet entry and is in its inventory before writing to any gateway. Writes to different gateways are separate: if a later gateway rejects a write or goes offline, earlier writes are not rolled back.
 
 See [Battery Modes and Schedules](Battery-Modes-and-Schedules) and [Power Limit Control](Power-Limit-Control) before using these actions in an automation.
 

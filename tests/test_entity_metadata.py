@@ -123,6 +123,7 @@ def test_exception_translation_catalogs_are_complete() -> None:
         "battery_operation_unsupported_v1",
         "battery_soc_range_invalid",
         "dongle_operation_unsupported_v1",
+        "invalid_action_target",
         "invalid_schedule",
         "inverter_power_failed",
         "lost_current_exceeds_output_current",
