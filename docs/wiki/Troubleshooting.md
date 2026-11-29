@@ -22,9 +22,9 @@ This usually clears by itself once the dongle and inverter have finished startin
 
 An existing Solplanet entry is configured with the same IP address or hostname, and Home Assistant could not match it to the device that answered. Two entries must not poll the same address, so setup stops.
 
-- If the dongle or inverter was replaced, delete the old entry under **Settings > Devices & services > Solplanet**, then add the integration again.
-- If the old entry is simply out of date, delete it and add the integration again. Entities keep their IDs when the same hardware is added back.
-- If you meant to add a second system, check that you entered its own address.
+- If the original system moved to a new address, open **Settings > Devices & services > Solplanet**, choose **Reconfigure** on its entry, and enter its new address. This keeps its settings. If a second dongle now uses the old address, you can add it after reconfiguring the first.
+- If you meant to add a second system and the first system has not moved, check that you entered the second dongle's address.
+- Remove the old entry only if its hardware was replaced or retired. If you have replacement hardware, add it as a new system.
 
 ## Dongle Address Or Wi-Fi Is Missing
 

@@ -34,7 +34,7 @@
       "cannot_connect": "Cannot connect to the discovered device",
       "unknown": "Unexpected error during discovery",
       "unique_id_mismatch": "The device at this address does not match the configured Solplanet device",
-      "address_in_use": "Another Solplanet entry already uses this address and could not be matched to this device. If the dongle or inverter was replaced, or that entry is out of date, delete it and add the integration again.",
+      "address_in_use": "Another Solplanet entry already uses this address and could not be matched to this device. If the original system moved, use Reconfigure on its entry to set its new address. Remove the old entry only if its hardware was replaced or retired.",
       "reconfigure_successful": "Configuration updated successfully"
     }
   },
