@@ -15,7 +15,6 @@
       "unknown": "Nieoczekiwany błąd"
     },
     "abort": {
-      "ambiguous_hardware": "Więcej niż jeden wpis Solplanet pasuje do tego urządzenia. Sprawdź istniejące wpisy przed ponowną konfiguracją.",
       "already_configured": "Urządzenie jest już skonfigurowane",
       "reconfigure_successful": "Konfiguracja została zaktualizowana pomyślnie"
     }
