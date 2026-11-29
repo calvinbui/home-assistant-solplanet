@@ -12,6 +12,20 @@
 
 A failed HTTPS test does not mean the dongle is unsupported. It may use HTTP on port 8484 instead.
 
+## Setup Says The Device Did Not Report A Serial Number
+
+The dongle answered, but it returned neither a dongle serial number, a usable MAC address, nor an inverter serial number. Setup needs one of these to recognise the same system later, so it does not create an entry without one.
+
+This usually clears by itself once the dongle and inverter have finished starting. Wait a few minutes and submit the form again.
+
+## Setup Says Another Entry Already Uses This Address
+
+An existing Solplanet entry is configured with the same IP address or hostname, and Home Assistant could not match it to the device that answered. Two entries must not poll the same address, so setup stops.
+
+- If the original system moved to a new address, open **Settings > Devices & services > Solplanet**, choose **Reconfigure** on its entry, and enter its new address. This keeps its settings. If a second dongle now uses the old address, you can add it after reconfiguring the first.
+- If you meant to add a second system and the first system has not moved, check that you entered the second dongle's address.
+- Remove the old entry only if its hardware was replaced or retired. If you have replacement hardware, add it as a new system.
+
 ## Dongle Address Or Wi-Fi Is Missing
 
 - Check your router's DHCP client list and create a reservation when you find the dongle.

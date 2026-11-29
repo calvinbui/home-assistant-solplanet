@@ -88,7 +88,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
             (inv.isn for inv in inverter_info.inv if isinstance(inv.isn, str) and inv.isn.strip()), None
         )
         if unique_id is None:
-            raise CannotConnect
+            raise MissingIdentity
         title = unique_id
 
     return {
@@ -145,6 +145,12 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                 match = entry
         return match
 
+    def _address_in_use(self, host: str) -> bool:
+        """Return whether another configured entry already polls this address."""
+        return any(
+            entry.data.get(CONF_HOST) == host for entry in self._async_current_entries(include_ignore=False)
+        )
+
     @staticmethod
     @override
     def async_get_options_flow(
@@ -161,6 +167,8 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 info = await validate_input(self.hass, user_input)
+            except MissingIdentity:
+                errors["base"] = "missing_identity"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except Exception:
@@ -243,7 +251,8 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                 reload_even_if_entry_is_unchanged=False,
             )
 
-        self._async_abort_entries_match({CONF_HOST: host})
+        if self._address_in_use(host):
+            return self.async_abort(reason="address_in_use")
         self._discovered_data = {**data, CONF_MAC: mac}
         self._discovered_title = info["title"]
         self.context["title_placeholders"] = {"name": self._discovered_title}
@@ -272,6 +281,8 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 info = await validate_input(self.hass, user_input)
+            except MissingIdentity:
+                errors["base"] = "missing_identity"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except Exception:
@@ -293,9 +304,10 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                         reason="already_configured",
                         reload_even_if_entry_is_unchanged=False,
                     )
-                # An older entry at this address may still have a host-based ID.
-                # Reconfigure can upgrade it after verifying device ownership.
-                self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST]})
+                # An entry that already polls this address was not matched to this hardware,
+                # so it is either out of date or belongs to a device that was replaced.
+                if self._address_in_use(user_input[CONF_HOST]):
+                    return self.async_abort(reason="address_in_use")
                 return self.async_create_entry(title=info["title"], data=user_input)
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
@@ -326,3 +338,7 @@ class SolplanetOptionsFlow(OptionsFlowWithReload):
 
 class CannotConnect(HomeAssistantError):
     """Error to indicate we cannot connect."""
+
+
+class MissingIdentity(CannotConnect):
+    """Error to indicate the gateway answered without a serial number or MAC address."""

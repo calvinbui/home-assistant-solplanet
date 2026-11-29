@@ -25,6 +25,7 @@ import custom_components.solplanet as integration
 from custom_components.solplanet.config_flow import (
     STEP_USER_DATA_SCHEMA,
     CannotConnect,
+    MissingIdentity,
     SolplanetConfigFlow,
     SolplanetOptionsFlow,
     validate_input,
@@ -195,7 +196,8 @@ async def test_user_retries_when_hardware_identity_is_missing(hass, user_input, 
         form = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}, data=user_input
         )
-        assert form["errors"] == {"base": "cannot_connect"}
+        # The gateway answered, so the form says what is missing instead of "failed to connect".
+        assert form["errors"] == {"base": "missing_identity"}
         assert not hass.config_entries.async_entries(DOMAIN)
         result = await hass.config_entries.flow.async_configure(form["flow_id"], user_input)
         await hass.async_block_till_done()
@@ -204,9 +206,19 @@ async def test_user_retries_when_hardware_identity_is_missing(hass, user_input, 
 
 
 @pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_DHCP])
-async def test_new_setup_does_not_duplicate_legacy_entry_at_same_host(hass, source) -> None:
+@pytest.mark.parametrize(
+    "existing_unique_id",
+    [
+        pytest.param("192.0.2.20", id="legacy host-based entry"),
+        pytest.param("PSN-OLD", id="entry for hardware that was replaced"),
+    ],
+)
+async def test_new_setup_does_not_duplicate_an_entry_at_the_same_host(
+    hass, source, existing_unique_id
+) -> None:
+    """An unmatched entry at the same address blocks setup and says why."""
     host = "192.0.2.20"
-    entry = _entry(host=host, unique_id=host)
+    entry = _entry(host=host, unique_id=existing_unique_id)
     entry.add_to_hass(hass)
     info = {"title": host, "unique_id": "INV-1", "mac_addresses": set(), "inverter_count": 1}
     with patch("custom_components.solplanet.config_flow.validate_input", return_value=info):
@@ -215,8 +227,29 @@ async def test_new_setup_does_not_duplicate_legacy_entry_at_same_host(hass, sour
             context={"source": source},
             data=_dhcp_info(ip=host) if source == config_entries.SOURCE_DHCP else {CONF_HOST: host},
         )
-    assert result["reason"] == "already_configured"
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "address_in_use"
     assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert entry.unique_id == existing_unique_id
+    assert entry.data[CONF_HOST] == host
+
+
+async def test_setup_ignores_an_ignored_discovery_when_checking_the_address(hass) -> None:
+    """An ignored discovery has no address and never blocks manual setup."""
+    ignored = MockConfigEntry(
+        domain=DOMAIN, data={}, unique_id="PSN-IGNORED", source=config_entries.SOURCE_IGNORE
+    )
+    ignored.add_to_hass(hass)
+    info = {"title": "192.0.2.20", "unique_id": "INV-1", "mac_addresses": set(), "inverter_count": 1}
+    with (
+        patch("custom_components.solplanet.config_flow.validate_input", return_value=info),
+        patch.object(integration, "async_setup_entry", return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}, data={CONF_HOST: "192.0.2.20"}
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def test_validate_input_wraps_connection_errors(hass, user_input) -> None:
@@ -677,6 +710,7 @@ async def test_dhcp_rejects_mismatched_or_non_inverter_devices(
     ("error", "reason"),
     [
         (CannotConnect(), "cannot_connect"),
+        (MissingIdentity(), "cannot_connect"),
         (RuntimeError("surprise"), "unknown"),
     ],
 )
@@ -795,6 +829,7 @@ async def test_reconfigure_validates_and_updates_existing_entry(
     ("first_result", "reason"),
     [
         (CannotConnect(), "cannot_connect"),
+        (MissingIdentity(), "missing_identity"),
         (RuntimeError("surprise"), "unknown"),
         ({"title": "new.local", "unique_id": ""}, "cannot_connect"),
     ],
