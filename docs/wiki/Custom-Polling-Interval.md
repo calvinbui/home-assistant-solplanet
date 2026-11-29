@@ -34,6 +34,8 @@ Choose entities that are enabled. Home Assistant ignores an update request for a
 3. Turn off **Enable polling for changes** and select **Update**.
 4. Restart Home Assistant if it asks you to.
 
+![The System options dialog for Solplanet with Enable polling for changes turned off](images/system-options.png)
+
 The integration still reads everything once when it starts or reloads, and settings you change from Home Assistant still update straight away.
 
 ## Create The Automations
