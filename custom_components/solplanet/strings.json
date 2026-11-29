@@ -29,6 +29,7 @@
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "abort": {
+      "ambiguous_hardware": "More than one Solplanet entry matches this hardware. Check the existing entries before configuring it again.",
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
       "cannot_connect": "Cannot connect to the discovered device",
       "unknown": "Unexpected error during discovery",

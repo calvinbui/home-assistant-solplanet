@@ -276,6 +276,74 @@ async def test_dhcp_discovery_skips_ignored_entries_when_looking_for_a_legacy_en
     assert ignored.data == {}
 
 
+@pytest.mark.parametrize(
+    "source", [config_entries.SOURCE_USER, config_entries.SOURCE_DHCP, config_entries.SOURCE_RECONFIGURE]
+)
+@pytest.mark.parametrize(("original_id", "reported_id"), [("INV-1", "PSN-1"), ("PSN-1", "INV-1")])
+async def test_registered_alternate_serial_reuses_entry(hass, source, original_id, reported_id) -> None:
+    """Moving address and switching between inverter and dongle serials keeps one entry."""
+    entry = _entry(host="192.0.2.10", unique_id=original_id, title="Roof solar")
+    entry.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    for identifier in ("INV-1", "dongle_PSN-1"):
+        registry.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, identifier)})
+    new_host = "192.0.2.20"
+    info = {"title": new_host, "unique_id": reported_id, "mac_addresses": set(), "inverter_count": 1}
+    context = {"source": source}
+    if source == config_entries.SOURCE_RECONFIGURE:
+        context["entry_id"] = entry.entry_id
+    with (
+        patch("custom_components.solplanet.config_flow.validate_input", return_value=info),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context=context,
+            data=_dhcp_info(ip=new_host) if source == config_entries.SOURCE_DHCP else {CONF_HOST: new_host},
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == (
+        "reconfigure_successful" if source == config_entries.SOURCE_RECONFIGURE else "already_configured"
+    )
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert entry.data[CONF_HOST] == new_host
+    assert entry.title == "Roof solar"
+    assert entry.unique_id == original_id
+    reload.assert_called_once_with(entry.entry_id)
+
+
+@pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_DHCP])
+async def test_conflicting_registered_owners_do_not_redirect_either_entry(hass, source) -> None:
+    """Conflicting registry evidence must not redirect either entry or create a third."""
+    first = _entry(host="192.0.2.10", unique_id="INV-1")
+    second = _entry(host="192.0.2.11", unique_id="INV-2")
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    registry.async_get_or_create(config_entry_id=first.entry_id, identifiers={(DOMAIN, "dongle_PSN-1")})
+    mac = "c0:48:2f:20:00:01"
+    registry.async_get_or_create(
+        config_entry_id=second.entry_id,
+        identifiers={(DOMAIN, "PSN-1")} if source == config_entries.SOURCE_USER else set(),
+        connections={(dr.CONNECTION_NETWORK_MAC, mac)},
+    )
+    info = {"title": "new", "unique_id": "PSN-1", "mac_addresses": {mac}, "inverter_count": 1}
+    with (
+        patch("custom_components.solplanet.config_flow.validate_input", return_value=info),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": source},
+            data=_dhcp_info() if source == config_entries.SOURCE_DHCP else {CONF_HOST: "new.local"},
+        )
+    assert result["reason"] == "ambiguous_hardware"
+    assert [
+        (entry.unique_id, entry.data[CONF_HOST]) for entry in hass.config_entries.async_entries(DOMAIN)
+    ] == [("INV-1", "192.0.2.10"), ("INV-2", "192.0.2.11")]
+    reload.assert_not_called()
+
+
 async def test_user_flow_success_and_duplicate_update(hass, user_input) -> None:
     """The user flow creates one entry and updates the host on rediscovery."""
     with patch(

@@ -29,6 +29,7 @@
       "unknown": "Error inesperado"
     },
     "abort": {
+      "ambiguous_hardware": "Más de una entrada de Solplanet coincide con este dispositivo. Revisa las entradas existentes antes de volver a configurarlo.",
       "already_configured": "El dispositivo ya está configurado",
       "cannot_connect": "No se puede conectar al dispositivo descubierto",
       "unknown": "Error inesperado durante el descubrimiento",
