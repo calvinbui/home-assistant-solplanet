@@ -13,18 +13,22 @@ Setup detects the protocol automatically, so you do not need to know which one y
 
 Solplanet systems are also sold under other brands, including AISWEI and VoltX. They work when they use the same dongle.
 
-The **ASW-WLAN-G1** dongle has been used successfully. Compatibility depends on the firmware's API rather than the model name printed on the dongle.
+Dongles reported working are the **Ai-Dongle LAN/WLAN (BA1300-30)**, the **B51312-30**, and the **ASW-WLAN-G1**. Compatibility depends on the firmware's API rather than the model name printed on the dongle.
 
 Newer dongles that use AISWEI's registered network hardware range are discovered automatically. Older dongles work but must be added by IP address or hostname.
 
 ## Systems Reported Working
 
-These combinations have been reported by users of this integration. The list is short because it only includes hardware someone has confirmed; many more systems work.
+These combinations have been reported by users of this integration in its issues and pull requests. All of them use a V2 dongle. The list only includes hardware someone has confirmed; many more systems work. An empty cell means the report did not name that part.
 
-| Inverter | Battery | Meter | Notes |
-| --- | --- | --- | --- |
-| ASW08kH-T2 | Ai-HB G2 series | | Battery schedule actions tested on real hardware |
-| ASW010K-SH | | EASTRON SEM1-M-2L-Grid | A second EASTRON SEM1-M-2L-PV meter is discovered without readings; see [Not Supported](#not-supported) |
+| Inverter | Battery | Meter | Dongle | Notes | Reported in |
+| --- | --- | --- | --- | --- | --- |
+| ASW5000H-S2 | ASW5120-LB-G3 | | | Work mode and SOC limit changes tested on real hardware | [#20](https://github.com/calvinbui/home-assistant-solplanet/pull/20) |
+| ASW08kH-T2 | Ai-HB G2 series | | | Battery schedule actions tested on real hardware | [#11](https://github.com/calvinbui/home-assistant-solplanet/pull/11) |
+| ASW010K-SH | ASW5120-LB-G3 | EASTRON SEM1-M-2L-Grid | B51312-30 | A second EASTRON SEM1-M-2L-PV meter is discovered without readings; see [Not Supported](#not-supported) | [#3](https://github.com/calvinbui/home-assistant-solplanet/issues/3), [#6](https://github.com/calvinbui/home-assistant-solplanet/issues/6) |
+| ASW010K-SH | None connected | | | | [#18](https://github.com/calvinbui/home-assistant-solplanet/issues/18) |
+| ASW10kH-T3 (three-phase) | | EASTRON SEM3-M-2L-CT1 (Grid) and SEM3-M-2L-CT2 | BA1300-30 | Readings from both meters work | [#1](https://github.com/calvinbui/home-assistant-solplanet/issues/1) |
+| ASW12kH-T3 (three-phase) | Ai-HB G2 series | | Ai-Dongle LAN/WLAN (BA1300-30) | **Grid status** is missing from the live data, and the Modbus fallback worked on one system but was rejected on another. The battery **Power** and **Sleep** switches are not available | [#7](https://github.com/calvinbui/home-assistant-solplanet/pull/7), [#23](https://github.com/calvinbui/home-assistant-solplanet/pull/23) |
 
 If your system works and is not listed, or does not work, please [open an issue](https://github.com/calvinbui/home-assistant-solplanet/issues) with your inverter, battery, meter, and dongle models and the integration's diagnostics download.
 
