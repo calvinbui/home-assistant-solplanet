@@ -75,6 +75,9 @@
     "dongle_operation_unsupported_v1": {
       "message": "Las operaciones del dongle no se admiten con el protocolo V1."
     },
+    "invalid_action_target": {
+      "message": "{target} no es un destino válido para esta acción de Solplanet."
+    },
     "invalid_schedule": {
       "message": "El horario no es válido: {error}"
     },

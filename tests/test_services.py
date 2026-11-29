@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import probatio
 import pytest
@@ -36,8 +36,8 @@ def _call(**data):
     return SimpleNamespace(data=data)
 
 
-def _device(*identifiers):
-    return SimpleNamespace(identifiers=identifiers)
+def _device(*identifiers, entry_id="entry-1"):
+    return SimpleNamespace(identifiers=identifiers, config_entry_id=entry_id)
 
 
 def _assert_translated_exception(
@@ -61,100 +61,23 @@ def test_build_target_extracts_only_supported_target_fields() -> None:
     }
 
 
-async def test_battery_target_resolution_handles_entity_and_device_lists() -> None:
-    """Battery targets resolve through entity registry devices and ignore unrelated IDs."""
-    devices = {
-        "battery": _device((DOMAIN, "battery_BAT-1")),
-        "battery2": _device(("other", "battery_WRONG"), (DOMAIN, "battery_BAT-2")),
-        "meter": _device((DOMAIN, "meter_METER-1")),
-    }
-    device_registry = SimpleNamespace(async_get=lambda device_id: devices.get(device_id))
-    entities = {
-        "sensor.battery": SimpleNamespace(device_id="battery"),
-        "sensor.meter": SimpleNamespace(device_id="meter"),
-        "sensor.no_device": SimpleNamespace(device_id=None),
-        "sensor.missing_device": SimpleNamespace(device_id="missing"),
-    }
-    entity_registry = SimpleNamespace(async_get=lambda entity_id: entities.get(entity_id))
-    with (
-        patch.object(services.dr, "async_get", return_value=device_registry),
-        patch.object(services.er, "async_get", return_value=entity_registry),
-    ):
-        result = await services.get_isn_from_target(
-            SimpleNamespace(),
-            {
-                "entity_id": [
-                    "sensor.battery",
-                    "sensor.meter",
-                    "sensor.no_device",
-                    "sensor.missing_device",
-                    "sensor.unknown",
-                ],
-                "device_id": ["battery2", "meter", "missing"],
-            },
-        )
-        single = await services.get_isn_from_target(
-            SimpleNamespace(), {"entity_id": "sensor.battery", "device_id": "battery"}
-        )
-        entity_only = await services.get_isn_from_target(SimpleNamespace(), {"entity_id": "sensor.battery"})
-        device_only = await services.get_isn_from_target(SimpleNamespace(), {"device_id": "battery2"})
-    assert set(result) == {"BAT-1", "BAT-2"}
-    assert single == ["BAT-1"]
-    assert entity_only == ["BAT-1"]
-    assert device_only == ["BAT-2"]
-
-
-async def test_meter_target_resolution_handles_entity_and_device_lists() -> None:
-    """Meter targets use the same registry path and require meter identifiers."""
-    devices = {
-        "meter": _device(("other", "meter_WRONG"), (DOMAIN, "meter_METER-1")),
-        "meter2": _device((DOMAIN, "meter_METER-2")),
-        "battery": _device((DOMAIN, "battery_BAT-1")),
-    }
-    device_registry = SimpleNamespace(async_get=lambda device_id: devices.get(device_id))
-    entities = {
-        "sensor.meter": SimpleNamespace(device_id="meter"),
-        "sensor.battery": SimpleNamespace(device_id="battery"),
-        "sensor.no_device": SimpleNamespace(device_id=None),
-        "sensor.missing": SimpleNamespace(device_id="missing"),
-    }
-    entity_registry = SimpleNamespace(async_get=lambda entity_id: entities.get(entity_id))
-    with (
-        patch.object(services.dr, "async_get", return_value=device_registry),
-        patch.object(services.er, "async_get", return_value=entity_registry),
-    ):
-        result = await services.get_meter_isn_from_target(
-            SimpleNamespace(),
-            {
-                "entity_id": [
-                    "sensor.meter",
-                    "sensor.battery",
-                    "sensor.no_device",
-                    "sensor.missing",
-                    "unknown",
-                ],
-                "device_id": ["meter2", "battery", "missing"],
-            },
-        )
-        single = await services.get_meter_isn_from_target(
-            SimpleNamespace(), {"entity_id": "sensor.meter", "device_id": "meter"}
-        )
-        entity_only = await services.get_meter_isn_from_target(
-            SimpleNamespace(), {"entity_id": "sensor.meter"}
-        )
-        device_only = await services.get_meter_isn_from_target(SimpleNamespace(), {"device_id": "meter2"})
-    assert set(result) == {"METER-1", "METER-2"}
-    assert single == ["METER-1"]
-    assert entity_only == ["METER-1"]
-    assert device_only == ["METER-2"]
-
-
 async def _setup_services(coordinator: FakeCoordinator | object | None = None):
     registry = FakeServiceRegistry()
     coordinator = coordinator or FakeCoordinator()
-    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
+    coordinator.api = SimpleNamespace(version="v2")
+    entry = SimpleNamespace(entry_id="entry-1", runtime_data=SimpleNamespace(coordinator=coordinator))
+    devices = {
+        "battery-device": _device((DOMAIN, "battery_bat-1")),
+        "meter-device": _device((DOMAIN, "meter_meter-1")),
+        "stale-battery": _device((DOMAIN, "battery_missing")),
+        "stale-meter": _device((DOMAIN, "meter_missing")),
+        "other-battery": _device((DOMAIN, "battery_bat-1"), entry_id="entry-2"),
+        "second-local-battery": _device((DOMAIN, "battery_bat-2")),
+        "other-meter": _device((DOMAIN, "meter_meter-1"), entry_id="entry-2"),
+    }
     hass = SimpleNamespace(
         services=registry,
+        data={services.dr.DATA_REGISTRY: SimpleNamespace(async_get=devices.get)},
         config_entries=SimpleNamespace(async_loaded_entries=Mock(return_value=[entry])),
     )
     services.async_setup_services(hass)
@@ -185,6 +108,113 @@ def _schedule_call(**overrides):
     return _call(**data)
 
 
+@pytest.mark.parametrize(
+    ("action", "device", "method", "fields"),
+    [
+        ("set_battery_config", "battery", "set_battery_config", {"soc_max": 95}),
+        ("clear_schedule", "battery", "modify_battery_schedule", {"day": "Mon"}),
+        ("set_schedule_slots", "battery", "modify_battery_schedule", _schedule_call().data),
+        ("replace_schedule_day", "battery", "replace_battery_schedule_day", {"day": "Mon", "slots": []}),
+        ("disable_meter_power_limit", "meter", "set_meter_power_limit", {}),
+    ],
+)
+async def test_unloaded_target_blocks_every_write(action, device, method, fields) -> None:
+    """The second device belongs to an unloaded entry, even though its serial matches the first."""
+    _, registry, coordinator = await _setup_services()
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers[action](
+            _call(**(fields | {"device_id": [f"{device}-device", f"other-{device}"]}))
+        )
+    assert exc_info.value.translation_key == f"{device}_coordinator_not_found"
+    getattr(coordinator, method).assert_not_awaited()
+
+
+async def test_entity_and_device_targets_are_checked_and_deduplicated() -> None:
+    _, registry, coordinator = await _setup_services()
+    handler = registry.handlers["set_battery_config"]
+    entities = {
+        "sensor.battery": SimpleNamespace(device_id="battery-device"),
+        "sensor.orphan": SimpleNamespace(device_id=None),
+    }
+    with patch.object(services.er, "async_get", return_value=SimpleNamespace(async_get=entities.get)):
+        for target in (
+            {"entity_id": ["sensor.battery", "sensor.orphan"]},
+            {"entity_id": ["sensor.battery", "sensor.unknown"]},
+            {"device_id": ["battery-device", "meter-device"]},
+            {"device_id": ["battery-device", "removed-device"]},
+        ):
+            with pytest.raises(ServiceValidationError) as exc_info:
+                await handler(_call(soc_max=95, **target))
+            assert exc_info.value.translation_key == "invalid_action_target"
+        coordinator.set_battery_config.assert_not_awaited()
+        await handler(_call(soc_max=95, entity_id="sensor.battery", device_id=["battery-device"]))
+        coordinator.set_battery_config.assert_awaited_once()
+
+
+async def test_validate_all_meter_gateways_before_writing() -> None:
+    hass, registry, first = await _setup_services()
+    second = FakeCoordinator()
+    second.api = SimpleNamespace(version="v2")
+    hass.config_entries.async_loaded_entries.return_value.append(
+        SimpleNamespace(entry_id="entry-2", runtime_data=SimpleNamespace(coordinator=second))
+    )
+    handler = registry.handlers["set_meter_limit_power"]
+    call = _power_call(device_id=["meter-device", "other-meter"])
+    second.get_max_inverter_rate_w = Mock(return_value=1000)
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(call)
+    assert exc_info.value.translation_key == "target_exceeds_rated_power"
+    first.set_meter_power_limit.assert_not_awaited()
+    second.set_meter_power_limit.assert_not_awaited()
+    second.get_max_inverter_rate_w.return_value = 5000
+    await handler(call)
+    first.set_meter_power_limit.assert_awaited_once()
+    second.set_meter_power_limit.assert_awaited_once()
+
+
+async def test_append_targets_the_shared_schedule_only_once() -> None:
+    _, registry, coordinator = await _setup_services()
+    coordinator.data["battery"]["bat-2"] = {}
+    await registry.handlers["set_schedule_slots"](
+        _schedule_call(device_id=["battery-device", "second-local-battery"])
+    )
+    coordinator.modify_battery_schedule.assert_awaited_once()
+
+
+async def test_replace_schedule_checks_every_rating_before_writing() -> None:
+    hass, registry, first = await _setup_services()
+    second = FakeCoordinator()
+    second.get_max_inverter_rate_w = Mock(return_value=1000)
+    hass.config_entries.async_loaded_entries.return_value.append(
+        SimpleNamespace(entry_id="entry-2", runtime_data=SimpleNamespace(coordinator=second))
+    )
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers["replace_schedule_day"](
+            _call(device_id=["battery-device", "other-battery"], day="Mon", slots=[], pin=2000)
+        )
+    assert exc_info.value.translation_key == "target_exceeds_rated_power"
+    first.replace_battery_schedule_day.assert_not_awaited()
+    second.replace_battery_schedule_day.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("version", "meter", "error"),
+    [
+        ("v1", {}, "meter_power_limit_unsupported_v1"),
+        ("v2", {"is_submeter": True}, "invalid_action_target"),
+        ("v2", {"app_info": {}}, "invalid_action_target"),
+    ],
+)
+async def test_meter_actions_reject_unsupported_targets(version, meter, error) -> None:
+    _, registry, coordinator = await _setup_services()
+    coordinator.api.version = version
+    coordinator.data["meter"]["meter-1"] = meter
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers["disable_meter_power_limit"](_call(device_id="meter-device"))
+    assert exc_info.value.translation_key == error
+    coordinator.set_meter_power_limit.assert_not_awaited()
+
+
 async def test_replace_schedule_day_validates_and_forwards_slots_and_power() -> None:
     """Replacement validates the complete day and forwards optional power values."""
     _hass, registry, coordinator = await _setup_services()
@@ -210,8 +240,7 @@ async def test_replace_schedule_day_validates_and_forwards_slots_and_power() -> 
         pout=3000,
     )
 
-    with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
-        await handler(call)
+    await handler(call)
 
     coordinator.replace_battery_schedule_day.assert_awaited_once_with(
         "bat-1",
@@ -236,10 +265,7 @@ async def test_replace_schedule_day_rejects_power_above_inverter_rating(
         **{power_field: 2100},
     )
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
+    with pytest.raises(ServiceValidationError) as exc_info:
         await registry.handlers["replace_schedule_day"](call)
 
     _assert_translated_exception(
@@ -273,10 +299,7 @@ async def test_replace_schedule_day_rejects_overlaps_without_writing() -> None:
         ],
     )
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
+    with pytest.raises(ServiceValidationError) as exc_info:
         await handler(call)
 
     _assert_translated_exception(
@@ -327,18 +350,12 @@ async def test_replace_schedule_day_rejects_unknown_targets() -> None:
     handler = registry.handlers["replace_schedule_day"]
     call = _call(device_id="battery-device", day="Mon", slots=[])
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=[])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(call)
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_call(day="Mon", slots=[]))
     _assert_translated_exception(exc_info.value, "no_valid_battery_targets")
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["missing"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(call)
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_call(**(call.data | {"device_id": "stale-battery"})))
     _assert_translated_exception(
         exc_info.value,
         "battery_coordinator_not_found",
@@ -352,26 +369,19 @@ async def test_set_schedule_slots_appends_to_the_fresh_schedule_and_validates() 
     _hass, registry, coordinator = await _setup_services()
     handler = registry.handlers["set_schedule_slots"]
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=[])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_schedule_call())
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_schedule_call(device_id=[]))
     _assert_translated_exception(exc_info.value, "no_valid_battery_targets")
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["missing"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_schedule_call())
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_schedule_call(device_id="stale-battery"))
     _assert_translated_exception(
         exc_info.value,
         "battery_coordinator_not_found",
         {"identifiers": "missing"},
     )
 
-    with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
-        await handler(_schedule_call())
+    await handler(_schedule_call())
     coordinator.modify_battery_schedule.assert_awaited_once()
     isn, add_slot = coordinator.modify_battery_schedule.await_args.args
     assert isn == "bat-1"
@@ -401,10 +411,7 @@ async def test_set_schedule_slots_appends_to_the_fresh_schedule_and_validates() 
 
     failure = HomeAssistantError("offline")
     coordinator.modify_battery_schedule.side_effect = failure
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-        pytest.raises(HomeAssistantError) as exc_info,
-    ):
+    with pytest.raises(HomeAssistantError) as exc_info:
         await handler(_schedule_call())
     assert exc_info.value is failure
 
@@ -414,18 +421,12 @@ async def test_clear_schedule_handles_day_all_missing_and_unmatched_targets() ->
     _hass, registry, coordinator = await _setup_services()
     handler = registry.handlers["clear_schedule"]
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=[])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
+    with pytest.raises(ServiceValidationError) as exc_info:
         await handler(_call(day="Mon"))
     _assert_translated_exception(exc_info.value, "no_valid_battery_targets")
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["missing"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_call(day="Mon"))
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_call(device_id="stale-battery", day="Mon"))
     _assert_translated_exception(
         exc_info.value,
         "battery_coordinator_not_found",
@@ -435,11 +436,10 @@ async def test_clear_schedule_handles_day_all_missing_and_unmatched_targets() ->
     monday = ScheduleSlot(1, 0, 1, "charge")
     friday = ScheduleSlot(18, 30, 2, "discharge")
     fresh = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [monday], "Fri": [friday]}
-    with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
-        await handler(_call(day="Mon"))
-        clear_monday = coordinator.modify_battery_schedule.await_args.args[1]
-        await handler(_call(day="all"))
-        clear_all = coordinator.modify_battery_schedule.await_args.args[1]
+    await handler(_call(device_id="battery-device", day="Mon"))
+    clear_monday = coordinator.modify_battery_schedule.await_args.args[1]
+    await handler(_call(device_id="battery-device", day="all"))
+    clear_all = coordinator.modify_battery_schedule.await_args.args[1]
 
     # Clearing one day keeps the other days the inverter currently holds.
     assert clear_monday(fresh) == fresh | {"Mon": []}
@@ -465,41 +465,40 @@ async def test_meter_power_handler_builds_absolute_and_percent_payloads() -> Non
     """Power limiting builds the two vendor payload variants."""
     _hass, registry, coordinator = await _setup_services()
     handler = registry.handlers["set_meter_limit_power"]
-    with patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"])):
-        await handler(_power_call())
-        assert coordinator.set_meter_power_limit.await_args.args[0] == {
-            "regulate": 10,
-            "ctrlType": 0,
-            "abs": 1,
-            "limitType": 0,
-            "lostTime": 10,
-            "lostPowerMax": 4000,
-            "powerDiff": 100,
-            "target": 3000,
-        }
-        await handler(_power_call(limitType=1, target=None, targetPer=75))
-        assert coordinator.set_meter_power_limit.await_args.args[0]["targetPer"] == 75
+    await handler(_power_call())
+    assert coordinator.set_meter_power_limit.await_args.args[0] == {
+        "regulate": 10,
+        "ctrlType": 0,
+        "abs": 1,
+        "limitType": 0,
+        "lostTime": 10,
+        "lostPowerMax": 4000,
+        "powerDiff": 100,
+        "target": 3000,
+    }
+    await handler(_power_call(limitType=1, target=None, targetPer=75))
+    assert coordinator.set_meter_power_limit.await_args.args[0]["targetPer"] == 75
 
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await handler(_power_call(target=None))
-        _assert_translated_exception(exc_info.value, "absolute_power_target_required")
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await handler(_power_call(limitType=1, target=None))
-        _assert_translated_exception(exc_info.value, "percentage_power_target_required")
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await handler(_power_call(target=5001))
-        _assert_translated_exception(
-            exc_info.value,
-            "target_exceeds_rated_power",
-            {"max_rate": "5000"},
-        )
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await handler(_power_call(lostPowerMax=5001))
-        _assert_translated_exception(
-            exc_info.value,
-            "lost_power_exceeds_rated_power",
-            {"max_rate": "5000"},
-        )
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(target=None))
+    _assert_translated_exception(exc_info.value, "absolute_power_target_required")
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(limitType=1, target=None))
+    _assert_translated_exception(exc_info.value, "percentage_power_target_required")
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(target=5001))
+    _assert_translated_exception(
+        exc_info.value,
+        "target_exceeds_rated_power",
+        {"max_rate": "5000"},
+    )
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(lostPowerMax=5001))
+    _assert_translated_exception(
+        exc_info.value,
+        "lost_power_exceeds_rated_power",
+        {"max_rate": "5000"},
+    )
 
 
 async def test_meter_power_rate_limit_and_target_failures() -> None:
@@ -508,27 +507,20 @@ async def test_meter_power_rate_limit_and_target_failures() -> None:
     handler = registry.handlers["set_meter_limit_power"]
     coordinator.get_max_inverter_rate_w = Mock(return_value=10000)
 
-    with patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"])):
-        await handler(_power_call(target=9999, lostPowerMax=9999))
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await handler(_power_call(target=10001, lostPowerMax=1))
-        _assert_translated_exception(
-            exc_info.value,
-            "target_exceeds_rated_power",
-            {"max_rate": "10000"},
-        )
+    await handler(_power_call(target=9999, lostPowerMax=9999))
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(target=10001, lostPowerMax=1))
+    _assert_translated_exception(
+        exc_info.value,
+        "target_exceeds_rated_power",
+        {"max_rate": "10000"},
+    )
 
-    with (
-        patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=[])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_power_call())
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(device_id=[]))
     _assert_translated_exception(exc_info.value, "no_valid_meter_targets")
-    with (
-        patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["missing"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_power_call())
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(device_id="stale-meter"))
     _assert_translated_exception(
         exc_info.value,
         "meter_coordinator_not_found",
@@ -539,95 +531,92 @@ async def test_meter_power_rate_limit_and_target_failures() -> None:
 async def test_current_zero_and_disable_meter_handlers() -> None:
     """Current, zero-power and disable services validate and forward exact payloads."""
     _hass, registry, coordinator = await _setup_services()
-    resolve = patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"]))
-    with resolve:
-        current = registry.handlers["set_meter_limit_current"]
-        with pytest.raises(ServiceValidationError) as exc_info:
-            await current(
-                _call(
-                    device_id="meter-device",
-                    lostTime=10,
-                    lostCurrMax=11,
-                    maxOutCurr=10,
-                    maxInCurr=9,
-                    currDiff=1,
-                )
-            )
-        _assert_translated_exception(
-            exc_info.value,
-            "lost_current_exceeds_output_current",
-        )
+    current = registry.handlers["set_meter_limit_current"]
+    with pytest.raises(ServiceValidationError) as exc_info:
         await current(
             _call(
                 device_id="meter-device",
-                lostTime="10",
-                lostCurrMax="8",
-                maxOutCurr="10",
-                maxInCurr="9",
-                currDiff="1",
+                lostTime=10,
+                lostCurrMax=11,
+                maxOutCurr=10,
+                maxInCurr=9,
+                currDiff=1,
             )
         )
-        assert coordinator.set_meter_power_limit.await_args.args[0] == {
-            "regulate": 10,
-            "ctrlType": 1,
-            "failSafe": 1,
-            "usageType": 0,
-            "lostTime": 10,
-            "lostCurrMax": 8,
-            "maxOutCurr": 10,
-            "maxInCurr": 9,
-            "currDiff": 1,
-        }
+    _assert_translated_exception(
+        exc_info.value,
+        "lost_current_exceeds_output_current",
+    )
+    await current(
+        _call(
+            device_id="meter-device",
+            lostTime="10",
+            lostCurrMax="8",
+            maxOutCurr="10",
+            maxInCurr="9",
+            currDiff="1",
+        )
+    )
+    assert coordinator.set_meter_power_limit.await_args.args[0] == {
+        "regulate": 10,
+        "ctrlType": 1,
+        "failSafe": 1,
+        "usageType": 0,
+        "lostTime": 10,
+        "lostCurrMax": 8,
+        "maxOutCurr": 10,
+        "maxInCurr": 9,
+        "currDiff": 1,
+    }
 
-        await registry.handlers["set_meter_zero_power"](_call(device_id="meter-device", lostTime="15"))
-        assert coordinator.set_meter_power_limit.await_args.args[0] == {
-            "regulate": 10,
-            "ctrlType": 2,
-            "lostTime": 15,
-        }
+    await registry.handlers["set_meter_zero_power"](_call(device_id="meter-device", lostTime="15"))
+    assert coordinator.set_meter_power_limit.await_args.args[0] == {
+        "regulate": 10,
+        "ctrlType": 2,
+        "lostTime": 15,
+    }
 
-        await registry.handlers["disable_meter_power_limit"](_call(device_id="meter-device"))
-        assert coordinator.set_meter_power_limit.await_args.args[0] == {"regulate": 5}
+    await registry.handlers["disable_meter_power_limit"](_call(device_id="meter-device"))
+    assert coordinator.set_meter_power_limit.await_args.args[0] == {"regulate": 5}
 
 
 async def test_compatibility_meter_power_handler_builds_setmeter_payload() -> None:
     """The 404 compatibility action scales percentage and maps its two toggles."""
     _hass, registry, coordinator = await _setup_services()
-    with patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"])):
-        await registry.handlers["set_compatibility_meter_power_limit"](
-            _call(
-                device_id="meter-device",
-                enabled=True,
-                target_percentage=5,
-                fail_safe=False,
-            )
+    await registry.handlers["set_compatibility_meter_power_limit"](
+        _call(
+            device_id="meter-device",
+            enabled=True,
+            target_percentage=5,
+            fail_safe=False,
         )
-        coordinator.set_compatibility_meter_power_limit.assert_awaited_once_with(
-            {
-                "enb": 1,
-                "mod": 1,
-                "regulate": 10,
-                "power_limit_mode": 0,
-                "com_interruption_enable_g100": 0,
-                "billing_method": 0,
-                "offset": 0,
-                "target": 500,
-                "abs": 0,
-            }
-        )
+    )
+    coordinator.set_compatibility_meter_power_limit.assert_awaited_once_with(
+        {
+            "enb": 1,
+            "mod": 1,
+            "regulate": 10,
+            "power_limit_mode": 0,
+            "com_interruption_enable_g100": 0,
+            "billing_method": 0,
+            "offset": 0,
+            "target": 500,
+            "abs": 0,
+        }
+    )
 
-        await registry.handlers["set_compatibility_meter_power_limit"](
-            _call(
-                device_id="meter-device",
-                enabled=False,
-                target_percentage=-0.5,
-                fail_safe=True,
-            )
+    await registry.handlers["set_compatibility_meter_power_limit"](
+        _call(
+            device_id="meter-device",
+            enabled=False,
+            target_percentage=-0.5,
+            fail_safe=True,
         )
-        payload = coordinator.set_compatibility_meter_power_limit.await_args.args[0]
-        assert payload["regulate"] == 5
-        assert payload["target"] == -50
-        assert payload["com_interruption_enable_g100"] == 1
+    )
+    payload = coordinator.set_compatibility_meter_power_limit.await_args.args[0]
+    assert payload["regulate"] == 5
+    assert payload["target"] == -50
+    assert payload["com_interruption_enable_g100"] == 1
 
 
 async def test_set_battery_config_forwards_mode_and_limits() -> None:
@@ -636,8 +625,7 @@ async def test_set_battery_config_forwards_mode_and_limits() -> None:
     handler = registry.handlers["set_battery_config"]
     call = _call(device_id="battery-device", mode="Reserve power mode", soc_min=10, soc_max=95)
 
-    with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
-        await handler(call)
+    await handler(call)
 
     coordinator.set_battery_config.assert_awaited_once_with(
         "bat-1",
@@ -662,18 +650,12 @@ async def test_set_battery_config_validates_before_writing() -> None:
         exc_info.value, "battery_soc_range_invalid", {"soc_min": "90", "soc_max": "90"}
     )
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=[])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_call(device_id="battery-device", soc_max=95))
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_call(soc_max=95))
     _assert_translated_exception(exc_info.value, "no_valid_battery_targets")
 
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["missing"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_call(device_id="battery-device", soc_max=95))
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_call(device_id="stale-battery", soc_max=95))
     _assert_translated_exception(exc_info.value, "battery_coordinator_not_found", {"identifiers": "missing"})
     coordinator.set_battery_config.assert_not_awaited()
 
