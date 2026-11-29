@@ -254,6 +254,28 @@ async def test_verified_legacy_entry_is_reused_at_new_address(hass, source) -> N
     assert entry.data[CONF_HOST] == "192.0.2.20"
 
 
+async def test_dhcp_discovery_skips_ignored_entries_when_looking_for_a_legacy_entry(hass) -> None:
+    """An ignored discovery has no host and must not break discovery of another dongle."""
+    ignored = MockConfigEntry(
+        domain=DOMAIN, data={}, unique_id="PSN-IGNORED", source=config_entries.SOURCE_IGNORE
+    )
+    ignored.add_to_hass(hass)
+    info = {
+        "title": "192.0.2.20",
+        "unique_id": "PSN-NEW",
+        "mac_addresses": {"c0:48:2f:20:00:01"},
+        "inverter_count": 1,
+    }
+    with patch("custom_components.solplanet.config_flow.validate_input", return_value=info):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_DHCP}, data=_dhcp_info()
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "dhcp_confirm"
+    assert ignored.data == {}
+
+
 async def test_user_flow_success_and_duplicate_update(hass, user_input) -> None:
     """The user flow creates one entry and updates the host on rediscovery."""
     with patch(

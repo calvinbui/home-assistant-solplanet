@@ -145,7 +145,8 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _legacy_entry_for_identity(self, unique_id: str) -> SolplanetConfigEntry | None:
         """Find an older host-based entry by the hardware it already registered."""
-        for entry in self._async_current_entries():
+        # Discovery flows also see ignored entries, which have no data and are never legacy entries.
+        for entry in self._async_current_entries(include_ignore=False):
             if entry.unique_id == entry.data[CONF_HOST] and self._entry_owns_identity(entry, unique_id):
                 return entry
         return None
