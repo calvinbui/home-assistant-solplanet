@@ -15,7 +15,6 @@
       },
       "reconfigure": {
         "title": "Reconfigurar Solplanet",
-        "description": "Cambia la dirección del dongle. La dirección se valida antes de actualizar la configuración.",
         "data": {
           "host": "Dirección IP / host del dongle Solplanet"
         },
@@ -40,7 +39,6 @@
     "step": {
       "init": {
         "title": "Configurar Solplanet",
-        "description": "Los datos en vivo se actualizan cada 60 segundos. Los metadatos y la configuración del dispositivo se actualizan cada hora.",
         "data": {
           "modbus_telemetry_fallbacks": "Activar alternativas de telemetría por Modbus"
         },
@@ -74,9 +72,6 @@
     },
     "dongle_operation_unsupported_v1": {
       "message": "Las operaciones del dongle no se admiten con el protocolo V1."
-    },
-    "invalid_action_target": {
-      "message": "{target} no es un destino válido para esta acción de Solplanet."
     },
     "invalid_schedule": {
       "message": "El horario no es válido: {error}"
