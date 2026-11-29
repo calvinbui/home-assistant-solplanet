@@ -603,8 +603,15 @@ async def test_battery_schedule_writes() -> None:
     _, api, runtime, coordinator = _base_coordinator()
     monday = ScheduleSlot(1, 0, 1, "charge")
     wednesday = ScheduleSlot(18, 30, 2, "discharge")
-    fresh_slots = {"Mon": [monday], "Wen": [wednesday]}
-    api.get_schedule.return_value = {"raw": {"Pin": 1000, "Pout": 2000}, "slots": fresh_slots}
+    raw = {
+        **{day: [0] * 6 for day in BatterySchedule.DAYS},
+        "Mon": [monday.to_raw(), 0, 0, 0, 0, 0],
+        "Wen": [wednesday.to_raw(), 0, 0, 0, 0, 0],
+        "Pin": 1000,
+        "Pout": 2000,
+    }
+    fresh_slots = BatterySchedule.decode_schedule(raw)
+    api.get_schedule.return_value = {"raw": raw, "slots": fresh_slots}
     added = ScheduleSlot(8, 0, 1, "charge")
     seen: dict[str, list[ScheduleSlot]] = {}
 
@@ -618,7 +625,7 @@ async def test_battery_schedule_writes() -> None:
     # The change is based on what the inverter holds now, not on the hourly cache.
     api.get_schedule.assert_awaited_once()
     assert seen == {day: [] for day in BatterySchedule.DAYS} | {"Mon": [], "Wen": [wednesday]}
-    assert fresh_slots == {"Mon": [monday], "Wen": [wednesday]}
+    assert fresh_slots == BatterySchedule.decode_schedule(raw)
     api.set_schedule_slots.assert_awaited_once_with(
         {
             "Mon": [monday.to_raw()],
@@ -657,7 +664,19 @@ async def test_battery_schedule_change_is_not_written_when_it_cannot_be_based_on
     modify.assert_not_called()
 
     api.get_schedule.side_effect = None
-    api.get_schedule.return_value = {"raw": {"Pin": 1000, "Pout": 2000}, "slots": {}}
+    raw = {"Pin": 1000, "Pout": 2000}
+    api.get_schedule.return_value = {"raw": raw, "slots": BatterySchedule.decode_schedule(raw)}
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await coordinator.modify_battery_schedule("bat", modify)
+    _assert_translated_exception(
+        exc_info.value,
+        "battery_operation_failed",
+        {"error": "The inverter returned an empty or malformed schedule"},
+    )
+    modify.assert_not_called()
+
+    raw = {**raw, **{day: [0] * 6 for day in BatterySchedule.DAYS}}
+    api.get_schedule.return_value = {"raw": raw, "slots": BatterySchedule.decode_schedule(raw)}
     rejection = ServiceValidationError(translation_domain=DOMAIN, translation_key="schedule_slot_limit")
     with pytest.raises(ServiceValidationError) as exc_info:
         await coordinator.modify_battery_schedule("bat", Mock(side_effect=rejection))

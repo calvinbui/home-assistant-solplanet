@@ -488,12 +488,15 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 current = await self.__api.get_schedule()
-                slots = modify({day: list(current["slots"].get(day, [])) for day in BatterySchedule.DAYS})
+                raw = current.get("raw")
+                if not _is_complete_raw_schedule(raw):
+                    raise ValueError("The inverter returned an empty or malformed schedule")
+                slots = modify({day: list(current["slots"][day]) for day in BatterySchedule.DAYS})
                 _LOGGER.debug("Setting schedule slots for %s: %s", sn, slots)
                 raw_schedule = BatterySchedule.encode_schedule(
                     slots,
-                    pin=current["raw"].get("Pin", 0),
-                    pout=current["raw"].get("Pout", 0),
+                    pin=raw["Pin"],
+                    pout=raw["Pout"],
                 )
                 _LOGGER.debug("Encoded schedule: %s", raw_schedule)
                 await self.__api.set_schedule_slots(raw_schedule)
