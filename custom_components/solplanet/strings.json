@@ -26,6 +26,7 @@
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "missing_identity": "The device answered but did not report a serial number or MAC address. Wait for it to finish starting, then try again.",
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "abort": {
@@ -33,6 +34,7 @@
       "cannot_connect": "Cannot connect to the discovered device",
       "unknown": "Unexpected error during discovery",
       "unique_id_mismatch": "The device at this address does not match the configured Solplanet device",
+      "address_in_use": "Another Solplanet entry already uses this address and could not be matched to this device. If the dongle or inverter was replaced, or that entry is out of date, delete it and add the integration again.",
       "reconfigure_successful": "Configuration updated successfully"
     }
   },
