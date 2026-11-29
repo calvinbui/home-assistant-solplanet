@@ -16,6 +16,7 @@
 **Reference**
 
 - [Entities and Actions](Entities-and-Actions)
+- [Supported Devices](Supported-Devices)
 
 **Help And Advanced Use**
 
