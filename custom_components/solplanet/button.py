@@ -11,7 +11,7 @@ from homeassistant.components.button import ButtonEntity, ButtonEntityDescriptio
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import SolplanetConfigEntry
 from .const import DISCOVERY_SIGNAL, DONGLE_IDENTIFIER
@@ -76,7 +76,7 @@ def create_dongle_entities_description(
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: SolplanetConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up button entities for Solplanet from a config entry."""
     coordinator = entry.runtime_data.coordinator

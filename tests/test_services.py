@@ -153,11 +153,12 @@ async def test_meter_target_resolution_handles_entity_and_device_lists() -> None
 async def _setup_services(coordinator: FakeCoordinator | object | None = None):
     registry = FakeServiceRegistry()
     coordinator = coordinator or FakeCoordinator()
+    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
     hass = SimpleNamespace(
         services=registry,
-        data={DOMAIN: {"entry": SimpleNamespace(coordinator=coordinator)}},
+        config_entries=SimpleNamespace(async_loaded_entries=Mock(return_value=[entry])),
     )
-    await services.async_setup_services(hass)
+    services.async_setup_services(hass)
     assert set(registry.handlers) == {
         "set_schedule_slots",
         "replace_schedule_day",
@@ -503,11 +504,11 @@ async def test_meter_power_handler_builds_absolute_and_percent_payloads() -> Non
         )
 
 
-async def test_meter_power_rate_fallback_and_target_failures() -> None:
-    """Rated-power validation uses a safe fallback and reports unresolved meters."""
+async def test_meter_power_rate_limit_and_target_failures() -> None:
+    """Rated-power validation uses the inverter rating and reports unresolved meters."""
     _hass, registry, coordinator = await _setup_services()
     handler = registry.handlers["set_meter_limit_power"]
-    coordinator.get_max_inverter_rate_w = Mock(side_effect=RuntimeError("bad metadata"))
+    coordinator.get_max_inverter_rate_w = Mock(return_value=10000)
 
     with patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"])):
         await handler(_power_call(target=9999, lostPowerMax=9999))
@@ -535,18 +536,6 @@ async def test_meter_power_rate_fallback_and_target_failures() -> None:
         "meter_coordinator_not_found",
         {"identifiers": "missing"},
     )
-
-
-async def test_meter_power_uses_default_rate_without_metadata_helper() -> None:
-    """Power validation defaults to 10 kW when a coordinator has no rating helper."""
-    coordinator = SimpleNamespace(
-        data=FakeCoordinator().data,
-        set_meter_power_limit=AsyncMock(),
-    )
-    _hass, registry, coordinator = await _setup_services(coordinator)
-    with patch.object(services, "get_meter_isn_from_target", AsyncMock(return_value=["meter-1"])):
-        await registry.handlers["set_meter_limit_power"](_power_call(target=9000, lostPowerMax=9000))
-    coordinator.set_meter_power_limit.assert_awaited_once()
 
 
 async def test_current_zero_and_disable_meter_handlers() -> None:

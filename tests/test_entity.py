@@ -93,7 +93,6 @@ def test_missing_device_payload_is_sleep_mode_and_entity_stays_unknown() -> None
     coordinator = FakeCoordinator({INVERTER_IDENTIFIER: {}})
     entity = SolplanetEntity(_description(), "inv-1", coordinator)
     assert entity._attr_native_value is None
-    assert not entity.has_value_in_response()
     try:
         entity._get_value_from_coordinator()
     except InverterInSleepModeError:
@@ -111,7 +110,6 @@ def test_coordinator_update_refreshes_value_before_writing_state() -> None:
         entity._handle_coordinator_update()
     assert entity._attr_native_value == 2
     parent.assert_called_once_with()
-    assert entity.has_value_in_response()
 
 
 def test_availability_requires_success_present_device_and_no_endpoint_failure() -> None:

@@ -11,6 +11,7 @@ from homeassistant.const import CONF_HOST, CONF_MAC, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from .api_adapter import SolplanetApiAdapter
 from .client import SolplanetClient
@@ -50,7 +51,7 @@ PLATFORMS: list[Platform] = [
     Platform.SWITCH,
     Platform.BUTTON,
 ]
-CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -262,15 +263,13 @@ async def async_remove_config_entry_device(
     return bool(solplanet_identifiers) and solplanet_identifiers.isdisjoint(current_identifiers)
 
 
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Solplanet integration (services only).
 
     Config entries are set up in `async_setup_entry`.
     """
-    hass.data.setdefault(DOMAIN, {})
-
     # Register services once for the integration domain.
-    await async_setup_services(hass)
+    async_setup_services(hass)
 
     return True
 
@@ -335,7 +334,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
     await runtime.dongle_coordinator.async_refresh()
 
     entry.runtime_data = runtime
-    hass.data[DOMAIN][entry.entry_id] = runtime
 
     @callback
     def _async_register_devices() -> None:
@@ -355,11 +353,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
 
 async def async_unload_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) -> bool:
     """Unload a config entry."""
-
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: SolplanetConfigEntry) -> bool:
