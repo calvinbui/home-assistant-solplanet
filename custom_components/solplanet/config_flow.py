@@ -288,7 +288,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
             else:
                 # Use stable hardware identity so changing IP/DNS doesn't create duplicates.
-                await self.async_set_unique_id(info["unique_id"])
+                await self.async_set_unique_id(info["unique_id"], raise_on_progress=False)
                 # If already configured, update the host and abort instead of creating a new entry.
                 self._abort_if_unique_id_configured(updates={CONF_HOST: user_input[CONF_HOST]})
                 return self.async_create_entry(title=info["title"], data=user_input)
