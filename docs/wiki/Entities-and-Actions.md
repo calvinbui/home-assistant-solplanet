@@ -62,6 +62,8 @@ We do not create a house-load entity. Calculating house load from inverter, batt
 
 Supported V2 dongles expose network details such as IP address, Wi-Fi signal, and warnings. They can also provide **Sync time** and **Reboot** buttons.
 
+When a dongle device exists, Home Assistant shows the inverter, battery, and meter as connected via the dongle, because every reading and setting passes through it.
+
 ## Actions
 
 We use Home Assistant actions for battery schedules and meter power-limit control. To try one:

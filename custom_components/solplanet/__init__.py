@@ -11,7 +11,7 @@ from homeassistant.const import CONF_HOST, CONF_MAC, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.typing import ConfigType
+from homeassistant.helpers.typing import UNDEFINED, ConfigType, UndefinedType
 
 from .api_adapter import SolplanetApiAdapter
 from .client import SolplanetClient
@@ -139,6 +139,9 @@ def _register_devices(
     configured_mac = getattr(entry, "data", {}).get(CONF_MAC)
     first_dongle_id = next(iter(data[DONGLE_IDENTIFIER]), None)
     first_inverter_id = next(iter(data[INVERTER_IDENTIFIER]), None)
+    # Every other device is reached through the dongle, so it is their via device. With
+    # no dongle in the inventory (V1, or a failed dongle read) an existing link is kept.
+    dongle_device_id: str | UndefinedType = UNDEFINED
 
     for dongle_id, dongle_entry in data[DONGLE_IDENTIFIER].items():
         dongle = dongle_entry.get("data", {}) or {}
@@ -147,22 +150,40 @@ def _register_devices(
             dongle.get("wlanmac"),
             configured_mac if dongle_id == first_dongle_id else None,
         )
-        device_registry.async_get_or_create(
+        identifiers = {(DOMAIN, f"{DONGLE_IDENTIFIER}_{dongle_id}")}
+        # Earlier releases assigned the dongle MAC to the inverter when the first
+        # V2 dongle read failed. HA may already have merged both identifiers on
+        # that device. Keep the inverter's registry ID and release the dongle identity.
+        for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+            if any(
+                identifier[0] == DOMAIN and _device_type_from_identifier(identifier) == INVERTER_IDENTIFIER
+                for identifier in device.identifiers
+            ) and (device.connections & connections or device.identifiers & identifiers):
+                device_registry.async_update_device(
+                    device.id,
+                    new_connections=device.connections - connections,
+                    new_identifiers=device.identifiers - identifiers,
+                )
+        dongle_device = device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             connections=connections,
-            identifiers={(DOMAIN, f"{DONGLE_IDENTIFIER}_{dongle_id}")},
+            identifiers=identifiers,
             name=dongle.get("nam") or "Solplanet Dongle",
             manufacturer=dongle.get("brd") or dongle.get("muf") or MANUFACTURER,
             model=dongle.get("mod") or dongle.get("hw") or "Dongle",
             serial_number=dongle.get("psn") or dongle_id,
-            hw_version=dongle.get("hw") or "",
-            sw_version=dongle.get("sw") or "",
+            hw_version=dongle.get("hw") or None,
+            sw_version=dongle.get("sw") or None,
         )
+        if dongle_id == first_dongle_id:
+            dongle_device_id = dongle_device.id
 
     for inverter_id, inverter_entry in data[INVERTER_IDENTIFIER].items():
         inverter_info = inverter_entry["info"]
         connections = _network_mac_connections(
-            configured_mac if first_dongle_id is None and inverter_id == first_inverter_id else None
+            configured_mac
+            if inverter_id == first_inverter_id and entry.runtime_data.api.version == "v1"
+            else None
         )
         device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
@@ -175,6 +196,7 @@ def _register_devices(
             sw_version=(
                 f"Master: {inverter_info.msw}, Slave: {inverter_info.ssw}, Security: {inverter_info.tsw}"
             ),
+            via_device_id=dongle_device_id,
         )
 
     for battery_id, battery_entry in data[BATTERY_IDENTIFIER].items():
@@ -202,13 +224,14 @@ def _register_devices(
             manufacturer=battery_manufacturer,
             model=battery_model,
             serial_number=battery_serial,
-            sw_version=battery_info.battery.softwarever if battery_info.battery else "",
-            hw_version=battery_info.battery.hardwarever if battery_info.battery else "",
+            sw_version=getattr(battery_info.battery, "softwarever", None) or None,
+            hw_version=getattr(battery_info.battery, "hardwarever", None) or None,
+            via_device_id=dongle_device_id,
         )
 
     for meter_id, meter_entry in data[METER_IDENTIFIER].items():
         if meter_entry.get("is_submeter"):
-            model_name = meter_entry.get("model_name") or ""
+            model_name = meter_entry.get("model_name") or None
             device_registry.async_get_or_create(
                 config_entry_id=entry.entry_id,
                 identifiers={(DOMAIN, f"{METER_IDENTIFIER}_{meter_id}")},
@@ -216,6 +239,7 @@ def _register_devices(
                 serial_number=meter_id,
                 manufacturer=MANUFACTURER,
                 model=model_name,
+                via_device_id=dongle_device_id,
             )
             continue
         meter_info = meter_entry.get("info")
@@ -237,7 +261,8 @@ def _register_devices(
                 name=model_name or "Meter",
                 serial_number=app_info.get("sn") or meter_id,
                 manufacturer=MANUFACTURER,
-                model=model_name or "",
+                model=model_name,
+                via_device_id=dongle_device_id,
             )
         elif meter_info is not None:
             model_name = meter_entry.get("model_name") or meter_info.name
@@ -247,7 +272,8 @@ def _register_devices(
                 name="Energy meter",
                 serial_number=meter_info.sn,
                 manufacturer=meter_info.manufactory,
-                model=model_name,
+                model=model_name or None,
+                via_device_id=dongle_device_id,
             )
 
     _remove_stale_devices(device_registry, entry, current_identifiers)

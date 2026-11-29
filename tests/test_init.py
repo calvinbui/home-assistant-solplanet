@@ -11,6 +11,8 @@ import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.typing import UNDEFINED
+from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.solplanet as integration
 from custom_components.solplanet.const import (
@@ -54,11 +56,14 @@ def _hass() -> SimpleNamespace:
 @pytest.fixture(autouse=True)
 def _patch_registry_entries() -> Iterator[None]:
     """Route the public config-entry lookup to the fake registry's entries."""
-    with patch.object(
-        integration.dr,
-        "async_entries_for_config_entry",
-        side_effect=lambda registry, entry_id: registry.entries_for_config_entry(entry_id),
-    ):
+    real_lookup = integration.dr.async_entries_for_config_entry
+
+    def lookup(registry, entry_id):
+        if isinstance(registry, dr.DeviceRegistry):
+            return real_lookup(registry, entry_id)
+        return registry.entries_for_config_entry(entry_id)
+
+    with patch.object(integration.dr, "async_entries_for_config_entry", side_effect=lookup):
         yield
 
 
@@ -74,7 +79,7 @@ def _registry(*devices: SimpleNamespace) -> SimpleNamespace:
 
 def _device(device_id: str, *identifiers: tuple[str, str]) -> SimpleNamespace:
     """Return a minimal device-registry entry."""
-    return SimpleNamespace(id=device_id, identifiers=set(identifiers))
+    return SimpleNamespace(id=device_id, identifiers=set(identifiers), connections=set())
 
 
 def test_register_devices_covers_all_inventory_types() -> None:
@@ -103,6 +108,7 @@ def test_register_devices_covers_all_inventory_types() -> None:
         name="SDM630",
     )
     runtime = SimpleNamespace(
+        api=SimpleNamespace(version="v2"),
         data={
             DONGLE_IDENTIFIER: {
                 "DG-1": {
@@ -130,7 +136,7 @@ def test_register_devices_covers_all_inventory_types() -> None:
                 "LEGACY-METER": {"info": legacy_meter},
                 "missing": {},
             },
-        }
+        },
     )
     entry = SimpleNamespace(
         data={CONF_MAC: "788899AABBCC"},
@@ -138,11 +144,23 @@ def test_register_devices_covers_all_inventory_types() -> None:
         runtime_data=runtime,
     )
     registry = _registry()
+    registry.async_get_or_create.side_effect = lambda **kwargs: SimpleNamespace(
+        id=f"device-{min(kwargs['identifiers'])[1]}"
+    )
 
     integration._register_devices(registry, entry)
 
     assert registry.async_get_or_create.call_count == 7
     calls = [call.kwargs for call in registry.async_get_or_create.call_args_list]
+    # The dongles are the gateways; every other device is reached through the first one.
+    assert "via_device_id" not in calls[0]
+    assert "via_device_id" not in calls[1]
+    assert [call["via_device_id"] for call in calls[2:]] == ["device-dongle_DG-1"] * 5
+    assert (calls[0]["hw_version"], calls[0]["sw_version"]) == ("H1", "S1")
+    # Values the dongle does not report are left unset instead of stored as empty text.
+    assert (calls[1]["hw_version"], calls[1]["sw_version"]) == (None, None)
+    assert (calls[3]["hw_version"], calls[3]["sw_version"]) == ("1.0", "2.0")
+    assert calls[5]["model"] is None
     assert calls[0]["name"] == "Roof gateway"
     assert calls[0]["connections"] == {
         (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff"),
@@ -158,6 +176,64 @@ def test_register_devices_covers_all_inventory_types() -> None:
     assert calls[4]["model"] == "EASTRON SDM630-Modbus V2"
     assert calls[5]["name"] == "Meter"
     assert calls[6]["name"] == "Energy meter"
+
+
+@pytest.mark.parametrize("legacy_identity", ["none", "mac", "merged"])
+async def test_register_devices_links_devices_to_the_dongle_in_the_registry(hass, legacy_identity) -> None:
+    """The real device registry shows the inverter, battery and meter behind the dongle."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local", CONF_MAC: "AABBCCDDEEFF"})
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        api=SimpleNamespace(version="v2"),
+        data={
+            DONGLE_IDENTIFIER: {},
+            INVERTER_IDENTIFIER: {
+                "INV-1": {"info": SimpleNamespace(isn="INV-1", model="ASW5000", msw="M", ssw="S", tsw="T")}
+            },
+            BATTERY_IDENTIFIER: {
+                "INV-1": {"info": SimpleNamespace(isn="INV-1", muf=None, mod=None, battery=None)}
+            },
+            METER_IDENTIFIER: {"MTR-1": {"app_info": {"sn": "MTR-1", "equipModel": 1}}},
+        },
+    )
+    registry = dr.async_get(hass)
+    connections = {(dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff")}
+    if legacy_identity != "none":
+        identifiers = {(DOMAIN, "INV-1")}
+        if legacy_identity == "merged":
+            identifiers.add((DOMAIN, "dongle_DG-1"))
+        registry.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers=identifiers, connections=connections
+        )
+    integration._register_devices(registry, entry)
+    inverter = registry.async_get_device_by_identifier((DOMAIN, "INV-1"), entry.entry_id)
+    assert inverter is not None
+    inverter_id = inverter.id
+    if legacy_identity == "none":
+        assert not inverter.connections
+
+    entry.runtime_data.data[DONGLE_IDENTIFIER] = {"DG-1": {"data": {"psn": "DG-1"}}}
+    integration._register_devices(registry, entry)
+
+    dongle = registry.async_get_device_by_identifier((DOMAIN, "dongle_DG-1"), entry.entry_id)
+    assert dongle is not None
+    assert dongle.id != inverter_id
+    assert dongle.connections == connections
+    assert dongle.via_device_id is None
+    assert (dongle.hw_version, dongle.sw_version) == (None, None)
+    for identifier in ("INV-1", "battery_INV-1", "meter_MTR-1"):
+        device = registry.async_get_device_by_identifier((DOMAIN, identifier), entry.entry_id)
+        assert device is not None
+        assert device.via_device_id == dongle.id
+
+    # A failed dongle read leaves the dongle out of the inventory; the link is kept.
+    entry.runtime_data.data[DONGLE_IDENTIFIER] = {}
+    integration._register_devices(registry, entry)
+    inverter = registry.async_get_device_by_identifier((DOMAIN, "INV-1"), entry.entry_id)
+    assert inverter is not None
+    assert inverter.id == inverter_id
+    assert not inverter.connections
+    assert inverter.via_device_id == dongle.id
 
 
 def test_register_devices_labels_indexed_sub_meter() -> None:
@@ -186,6 +262,8 @@ def test_register_devices_labels_indexed_sub_meter() -> None:
 
     calls = [call.kwargs for call in registry.async_get_or_create.call_args_list]
     assert [item["name"] for item in calls] == ["Energy meter", "EASTRON SEM3-M-2L-CT2"]
+    # Without a dongle device (V1) there is nothing to link through.
+    assert [item["via_device_id"] for item in calls] == [UNDEFINED, UNDEFINED]
     assert calls[0]["serial_number"] is None
     assert calls[1]["serial_number"] == "INV_sub1"
     assert calls[1]["model"] == "EASTRON SEM3-M-2L-CT2"
@@ -202,12 +280,13 @@ def test_register_devices_removes_only_authoritatively_stale_devices() -> None:
         tsw="T1",
     )
     runtime = SimpleNamespace(
+        api=SimpleNamespace(version="v2"),
         data={
             DONGLE_IDENTIFIER: {"DG-1": {"data": {}}},
             INVERTER_IDENTIFIER: {"INV-1": {"info": inverter_info}},
             BATTERY_IDENTIFIER: {},
             METER_IDENTIFIER: {"METER-1": {"app_info": {"sn": "METER-1", "equipModel": "1"}}},
-        }
+        },
     )
     entry = SimpleNamespace(entry_id="entry-id", runtime_data=runtime)
     registry = _registry(
@@ -235,7 +314,7 @@ def test_register_devices_removes_only_authoritatively_stale_devices() -> None:
         call("stale-meter"),
     ]
     registry.async_update_device.assert_not_called()
-    registry.entries_for_config_entry.assert_called_once_with("entry-id")
+    registry.entries_for_config_entry.assert_called_with("entry-id")
 
 
 def test_register_devices_preserves_uncertain_dongle_and_meter_entries() -> None:
@@ -251,12 +330,13 @@ def test_register_devices_preserves_uncertain_dongle_and_meter_entries() -> None
         data={CONF_MAC: "AABBCCDDEEFF"},
         entry_id="entry-id",
         runtime_data=SimpleNamespace(
+            api=SimpleNamespace(version="v1"),
             data={
                 DONGLE_IDENTIFIER: {},
                 INVERTER_IDENTIFIER: {"INV-1": {"info": inverter_info}},
                 BATTERY_IDENTIFIER: {"BAT-PRESENT": {"info": None}},
                 METER_IDENTIFIER: {},
-            }
+            },
         ),
     )
     registry = _registry(
