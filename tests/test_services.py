@@ -14,7 +14,6 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from custom_components.solplanet import services
 from custom_components.solplanet.client import BatterySchedule, BatteryWorkModes, ScheduleSlot
 from custom_components.solplanet.const import (
-    BATTERY_IDENTIFIER,
     DOMAIN,
 )
 from tests.helpers import FakeCoordinator
@@ -348,8 +347,8 @@ async def test_replace_schedule_day_rejects_unknown_targets() -> None:
     coordinator.replace_battery_schedule_day.assert_not_awaited()
 
 
-async def test_set_schedule_slots_updates_copy_and_validates_failures() -> None:
-    """Schedule slots are appended, validated, and failed validation leaves cached data intact."""
+async def test_set_schedule_slots_appends_to_the_fresh_schedule_and_validates() -> None:
+    """A slot is appended to the freshly read day, and invalid results are rejected."""
     _hass, registry, coordinator = await _setup_services()
     handler = registry.handlers["set_schedule_slots"]
 
@@ -373,16 +372,21 @@ async def test_set_schedule_slots_updates_copy_and_validates_failures() -> None:
 
     with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
         await handler(_schedule_call())
-    new_slots = coordinator.set_battery_schedule_slots.await_args.args[1]
-    assert len(new_slots["Mon"]) == 2
+    coordinator.modify_battery_schedule.assert_awaited_once()
+    isn, add_slot = coordinator.modify_battery_schedule.await_args.args
+    assert isn == "bat-1"
 
-    original_slots = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["schedule"]["slots"]
-    original_count = len(original_slots["Mon"])
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_schedule_call(start_hour=1))
+    # The handler never reads the cached schedule: the modifier works on whatever
+    # the coordinator read from the inverter just before writing.
+    existing = ScheduleSlot(1, 0, 1, "charge")
+    fresh = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [existing]}
+    updated = add_slot(fresh)
+    assert updated["Mon"] == [existing, ScheduleSlot(3, 0, 1, "charge")]
+    assert updated["Tus"] == []
+    assert fresh["Mon"] == [existing]
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        add_slot(fresh | {"Mon": [ScheduleSlot(3, 0, 2, "discharge")]})
     assert exc_info.value.translation_placeholders is not None
     assert "overlaps" in exc_info.value.translation_placeholders["error"]
     _assert_translated_exception(
@@ -390,31 +394,19 @@ async def test_set_schedule_slots_updates_copy_and_validates_failures() -> None:
         "invalid_schedule",
         exc_info.value.translation_placeholders,
     )
-    assert len(original_slots["Mon"]) == original_count
 
-    original_slots["Mon"] = [ScheduleSlot(index, 0, 1, "charge") for index in range(6)]
-    with (
-        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-        pytest.raises(ServiceValidationError) as exc_info,
-    ):
-        await handler(_schedule_call(start_hour=12))
+    with pytest.raises(ServiceValidationError) as exc_info:
+        add_slot(fresh | {"Mon": [ScheduleSlot(index + 10, 0, 1, "charge") for index in range(6)]})
     _assert_translated_exception(exc_info.value, "schedule_slot_limit")
 
-    original_slots["Mon"] = []
-    for failure, detail in [(ConnectionError("offline"), "offline"), (TimeoutError(), "TimeoutError")]:
-        coordinator.set_battery_schedule_slots.side_effect = failure
-        with (
-            patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
-            pytest.raises(HomeAssistantError) as exc_info,
-        ):
-            await handler(_schedule_call())
-        assert not isinstance(exc_info.value, ServiceValidationError)
-        _assert_translated_exception(
-            exc_info.value,
-            "communication_error",
-            {"error": detail},
-        )
-        assert original_slots["Mon"] == []
+    failure = HomeAssistantError("offline")
+    coordinator.modify_battery_schedule.side_effect = failure
+    with (
+        patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])),
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await handler(_schedule_call())
+    assert exc_info.value is failure
 
 
 async def test_clear_schedule_handles_day_all_missing_and_unmatched_targets() -> None:
@@ -440,13 +432,19 @@ async def test_clear_schedule_handles_day_all_missing_and_unmatched_targets() ->
         {"identifiers": "missing"},
     )
 
+    monday = ScheduleSlot(1, 0, 1, "charge")
+    friday = ScheduleSlot(18, 30, 2, "discharge")
+    fresh = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [monday], "Fri": [friday]}
     with patch.object(services, "get_isn_from_target", AsyncMock(return_value=["bat-1"])):
         await handler(_call(day="Mon"))
-        one_day = coordinator.set_battery_schedule_slots.await_args.args[1]
-        assert one_day["Mon"] == []
+        clear_monday = coordinator.modify_battery_schedule.await_args.args[1]
         await handler(_call(day="all"))
-        all_days = coordinator.set_battery_schedule_slots.await_args.args[1]
-    assert all_days == {day: [] for day in BatterySchedule.DAYS}
+        clear_all = coordinator.modify_battery_schedule.await_args.args[1]
+
+    # Clearing one day keeps the other days the inverter currently holds.
+    assert clear_monday(fresh) == fresh | {"Mon": []}
+    assert clear_all(fresh) == {day: [] for day in BatterySchedule.DAYS}
+    assert fresh["Mon"] == [monday]
 
 
 def _power_call(**overrides):
