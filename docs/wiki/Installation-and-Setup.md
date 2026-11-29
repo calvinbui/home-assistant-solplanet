@@ -44,8 +44,7 @@ To add the integration manually:
 2. Select **Add integration**.
 3. Search for **Solplanet**.
 4. Enter the dongle IP address or hostname without `http://`, `https://`, or a port number.
-5. Leave the live data update interval at 60 seconds for your first setup.
-6. Submit the form and wait for the first update to finish.
+5. Submit the form and wait for the first update to finish.
 
 We automatically try the supported HTTPS and HTTP connection methods. When setup succeeds, we create devices for the inverter and any batteries, meters, or dongles that the system reports. The integration checks the device inventory hourly, so newly reported devices and newly exposed entities can appear without restarting Home Assistant. Devices confirmed absent from a successful inventory are removed from this config entry; devices omitted by an uncertain dongle or meter response are preserved.
 
@@ -73,11 +72,20 @@ The ASW-WLAN-G1 has been used successfully with this integration, but compatibil
 
 The dongle may continue connecting to Solplanet cloud services while we use its local API. Blocking its internet access is optional and does not necessarily make local updates faster or more reliable. See [Advanced Local Access](Advanced-Local-Access) before running it offline.
 
-## Change The Dongle Address Or Update Interval
+## Change The Dongle Address
 
 Open **Settings > Devices & services > Solplanet** and select **Reconfigure** to change the dongle IP address or hostname. The integration connects to the new address and confirms that it belongs to the same Solplanet system before saving it.
 
-The reconfigure form also accepts a new live-data interval. The allowed range is 10 to 3600 seconds, and the default is 60 seconds. You can change only the interval through **Configure** as well.
+## Change The Update Interval And Other Options
+
+Open **Settings > Devices & services > Solplanet** and select **Configure**. The integration reloads when you save a change.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| Live data update interval (seconds) | 60 | Seconds between live telemetry updates. The allowed range is 10 to 3600 seconds. |
+| Enable Modbus telemetry fallbacks | Off | Reads missing live values, such as **Grid status**, over Modbus. See [Entities and Actions](Entities-and-Actions#inverter). |
+
+Live data is polled every 60 seconds until you change the interval. It is not asked for during setup.
 
 This interval controls live inverter, battery, meter, and dongle-warning data. Device inventory, identity, network details, schedules, and other settings refresh separately every hour. Supported setting changes also request a metadata refresh so their entities can update without waiting for the next hourly cycle.
 

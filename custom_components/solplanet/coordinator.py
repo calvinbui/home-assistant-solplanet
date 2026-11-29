@@ -972,7 +972,7 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
     ) -> None:
         """Initialize the inverter coordinator."""
         self._modbus_telemetry_fallbacks = (
-            config_entry.data.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False) is True
+            config_entry.options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False) is True
         )
         self._grid_status_retry_after: dict[int, float] = {}
         self._grid_status_failures: dict[int, int] = {}

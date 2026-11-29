@@ -3,12 +3,10 @@
     "step": {
       "user": {
         "data": {
-          "host": "Dirección IP / host del inversor Solplanet",
-          "interval": "Intervalo de actualización de datos en vivo (segundos)"
+          "host": "Dirección IP / host del inversor Solplanet"
         },
         "data_description": {
-          "host": "La dirección IP local o el nombre de host del dongle de red Solplanet.",
-          "interval": "Segundos entre actualizaciones de telemetría en vivo."
+          "host": "La dirección IP local o el nombre de host del dongle de red Solplanet."
         }
       },
       "dhcp_confirm": {
@@ -17,14 +15,12 @@
       },
       "reconfigure": {
         "title": "Reconfigurar Solplanet",
-        "description": "Cambia la dirección del dongle y el intervalo de sondeo de telemetría en vivo. La dirección se valida antes de actualizar la configuración.",
+        "description": "Cambia la dirección del dongle. La dirección se valida antes de actualizar la configuración.",
         "data": {
-          "host": "Dirección IP / host del dongle Solplanet",
-          "interval": "Intervalo de actualización de datos en vivo (segundos)"
+          "host": "Dirección IP / host del dongle Solplanet"
         },
         "data_description": {
-          "host": "La nueva dirección IP local o nombre de host del mismo dongle Solplanet.",
-          "interval": "Segundos entre actualizaciones de telemetría en vivo."
+          "host": "La nueva dirección IP local o nombre de host del mismo dongle Solplanet."
         }
       }
     },

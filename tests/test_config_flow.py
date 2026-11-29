@@ -47,7 +47,7 @@ def _enable_custom_integrations(enable_custom_integrations):
 @pytest.fixture
 def user_input() -> dict:
     """Return representative form input."""
-    return {CONF_HOST: "inverter.local", CONF_INTERVAL: 60}
+    return {CONF_HOST: "inverter.local"}
 
 
 def _entry(
@@ -59,9 +59,12 @@ def _entry(
 ) -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN,
-        data={CONF_HOST: host, CONF_INTERVAL: interval},
+        data={CONF_HOST: host},
+        options={CONF_INTERVAL: interval},
         title=title or host,
         unique_id=unique_id,
+        version=1,
+        minor_version=3,
     )
 
 
@@ -74,18 +77,31 @@ def _dhcp_info(
     return DhcpServiceInfo(ip=ip, hostname="aiswei-device", macaddress=mac)
 
 
-def test_interval_schema_accepts_defaults_and_supported_bounds() -> None:
-    """The polling interval is coerced and constrained."""
-    assert STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local"})[CONF_INTERVAL] == 60
-    assert STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local", CONF_INTERVAL: "10"})[CONF_INTERVAL] == 10
-    assert STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local", CONF_INTERVAL: 3600})[CONF_INTERVAL] == 3600
+def test_setup_schema_asks_only_for_the_host() -> None:
+    """The polling interval is an option, not a field of the setup form."""
+    assert STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local"}) == {CONF_HOST: "inverter.local"}
+    with pytest.raises(probatio.Invalid):
+        STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local", CONF_INTERVAL: 60})
+
+
+async def test_options_interval_accepts_defaults_and_supported_bounds(hass) -> None:
+    """The polling interval option is coerced, constrained and defaults to 60 seconds."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"})
+    entry.add_to_hass(hass)
+    schema = (await hass.config_entries.options.async_init(entry.entry_id))["data_schema"]
+    assert schema({}) == {CONF_INTERVAL: DEFAULT_INTERVAL, CONF_MODBUS_TELEMETRY_FALLBACKS: False}
+    assert schema({CONF_INTERVAL: "10"})[CONF_INTERVAL] == 10
+    assert schema({CONF_INTERVAL: 3600})[CONF_INTERVAL] == 3600
 
 
 @pytest.mark.parametrize("interval", [9, 3601, "not-a-number"])
-def test_interval_schema_rejects_unsupported_values(interval) -> None:
+async def test_options_interval_rejects_unsupported_values(hass, interval) -> None:
     """Values outside the supported polling range are rejected."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    schema = (await hass.config_entries.options.async_init(entry.entry_id))["data_schema"]
     with pytest.raises(probatio.Invalid):
-        STEP_USER_DATA_SCHEMA({CONF_HOST: "inverter.local", CONF_INTERVAL: interval})
+        schema({CONF_INTERVAL: interval})
 
 
 async def test_validate_input_v2_prefers_dongle_identity(hass, user_input) -> None:
@@ -223,7 +239,7 @@ async def test_user_flow_success_and_duplicate_update(hass, user_input) -> None:
         duplicate = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": config_entries.SOURCE_USER},
-            data={CONF_HOST: "new.local", CONF_INTERVAL: 120},
+            data={CONF_HOST: "new.local"},
         )
     assert duplicate["type"] is FlowResultType.ABORT
     assert duplicate["reason"] == "already_configured"
@@ -297,7 +313,6 @@ async def test_dhcp_discovery_requires_confirmation_and_creates_entry(hass) -> N
     assert created["title"] == discovery_info.ip
     assert created["data"] == {
         CONF_HOST: discovery_info.ip,
-        CONF_INTERVAL: DEFAULT_INTERVAL,
         CONF_MAC: normalized_mac,
     }
     assert created["result"].unique_id == "PSN-1"
@@ -390,9 +405,9 @@ async def test_dhcp_updates_only_literal_ip_hosts_for_known_device(
     assert result["reason"] == "already_configured"
     assert entry.data == {
         CONF_HOST: expected_host,
-        CONF_INTERVAL: 90,
         CONF_MAC: normalized_mac,
     }
+    assert entry.options == {CONF_INTERVAL: 90}
     assert entry.title == expected_title
     schedule_reload.assert_called_once_with(entry.entry_id)
 
@@ -441,7 +456,6 @@ async def test_dhcp_uses_registered_mac_to_upgrade_legacy_unique_id(hass) -> Non
     assert entry.title == discovery_info.ip
     assert entry.data == {
         CONF_HOST: discovery_info.ip,
-        CONF_INTERVAL: 90,
         CONF_MAC: normalized_mac,
     }
 
@@ -573,10 +587,11 @@ async def test_dhcp_rejects_placeholder_mac_before_probing(hass) -> None:
 
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_options_flow_shows_current_value_and_updates_entry(hass, enabled: bool) -> None:
-    """The options flow persists the selected interval and reloads the entry."""
+    """The options flow stores its settings as entry options and reloads the entry."""
     entry = _entry(interval=30)
     entry.add_to_hass(hass)
-    with patch.object(hass.config_entries, "async_reload", AsyncMock(return_value=True)) as reload:
+    original_data = dict(entry.data)
+    with patch.object(hass.config_entries, "async_schedule_reload", Mock()) as schedule_reload:
         form = await hass.config_entries.options.async_init(entry.entry_id)
         assert form["type"] is FlowResultType.FORM
         assert form["data_schema"]({})[CONF_INTERVAL] == 30
@@ -585,13 +600,12 @@ async def test_options_flow_shows_current_value_and_updates_entry(hass, enabled:
             form["flow_id"], {CONF_INTERVAL: 120, CONF_MODBUS_TELEMETRY_FALLBACKS: enabled}
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.data[CONF_INTERVAL] == 120
-    assert entry.data[CONF_MODBUS_TELEMETRY_FALLBACKS] is enabled
-    flow = SolplanetOptionsFlow(entry)
-    flow.hass = hass
-    form = await flow.async_step_init()
+    assert entry.options == {CONF_INTERVAL: 120, CONF_MODBUS_TELEMETRY_FALLBACKS: enabled}
+    assert entry.data == original_data
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    assert form["data_schema"]({})[CONF_INTERVAL] == 120
     assert form["data_schema"]({})[CONF_MODBUS_TELEMETRY_FALLBACKS] is enabled
-    reload.assert_awaited_once_with(entry.entry_id)
+    schedule_reload.assert_called_once_with(entry.entry_id)
 
 
 @pytest.mark.parametrize(
@@ -613,7 +627,7 @@ async def test_reconfigure_validates_and_updates_existing_entry(
         entry,
         data={**entry.data, CONF_MAC: "c0:48:2f:20:00:01"},
     )
-    new_data = {CONF_HOST: "new.local", CONF_INTERVAL: 90}
+    new_data = {CONF_HOST: "new.local"}
 
     with (
         patch(
@@ -635,7 +649,6 @@ async def test_reconfigure_validates_and_updates_existing_entry(
         )
         assert form["type"] is FlowResultType.FORM
         assert get_schema_suggested_value(form["data_schema"].schema, CONF_HOST) == "old.local"
-        assert get_schema_suggested_value(form["data_schema"].schema, CONF_INTERVAL) == 45
         result = await hass.config_entries.flow.async_configure(form["flow_id"], new_data)
 
     assert result["type"] is FlowResultType.ABORT
@@ -644,6 +657,7 @@ async def test_reconfigure_validates_and_updates_existing_entry(
         **new_data,
         CONF_MAC: "c0:48:2f:20:00:01",
     }
+    assert entry.options == {CONF_INTERVAL: 45}
     assert entry.title == expected_title
     assert entry.unique_id == "PSN-1"
     assert hass.config_entries.async_entries(DOMAIN) == [entry]
@@ -668,7 +682,7 @@ async def test_reconfigure_recovers_from_validation_errors(
     entry = _entry(interval=45, unique_id="PSN-1")
     entry.add_to_hass(hass)
     original_data = dict(entry.data)
-    new_data = {CONF_HOST: "new.local", CONF_INTERVAL: 90}
+    new_data = {CONF_HOST: "new.local"}
 
     with (
         patch(
@@ -698,9 +712,6 @@ async def test_reconfigure_recovers_from_validation_errors(
         assert failed["type"] is FlowResultType.FORM
         assert failed["errors"] == {"base": reason}
         assert get_schema_suggested_value(failed["data_schema"].schema, CONF_HOST) == new_data[CONF_HOST]
-        assert (
-            get_schema_suggested_value(failed["data_schema"].schema, CONF_INTERVAL) == new_data[CONF_INTERVAL]
-        )
         assert entry.data == original_data
         schedule_reload.assert_not_called()
 
@@ -720,7 +731,7 @@ async def test_reconfigure_upgrades_a_verified_legacy_identity(hass) -> None:
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"{DONGLE_IDENTIFIER}_PSN-1")},
     )
-    new_data = {CONF_HOST: "new.local", CONF_INTERVAL: 90}
+    new_data = {CONF_HOST: "new.local"}
 
     with (
         patch(
@@ -775,13 +786,13 @@ async def test_reconfigure_rejects_a_different_device(hass, entry_unique_id: str
                 "source": config_entries.SOURCE_RECONFIGURE,
                 "entry_id": entry.entry_id,
             },
-            data={CONF_HOST: "other.local", CONF_INTERVAL: 90},
+            data={CONF_HOST: "other.local"},
         )
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "unique_id_mismatch"
     assert entry.data == original_data
-    assert other_entry.data == {CONF_HOST: "other.local", CONF_INTERVAL: 60}
+    assert other_entry.data == {CONF_HOST: "other.local"}
     schedule_reload.assert_not_called()
 
 
@@ -813,7 +824,7 @@ async def test_reconfigure_does_not_duplicate_a_stable_identity(hass) -> None:
                 "source": config_entries.SOURCE_RECONFIGURE,
                 "entry_id": legacy_entry.entry_id,
             },
-            data={CONF_HOST: "other.local", CONF_INTERVAL: 90},
+            data={CONF_HOST: "other.local"},
         )
 
     assert result["type"] is FlowResultType.ABORT
@@ -830,12 +841,18 @@ def test_options_flow_factory() -> None:
 
 
 async def test_config_entry_setup_registers_real_platform_entities(hass) -> None:
-    """A real config entry forwards platforms and registers their entities in HA."""
+    """A real pre-1.3 entry is migrated, forwards platforms and registers entities in HA."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="inverter.local",
-        data={CONF_HOST: "inverter.local", CONF_INTERVAL: 60},
+        data={
+            CONF_HOST: "inverter.local",
+            CONF_INTERVAL: 45,
+            CONF_MODBUS_TELEMETRY_FALLBACKS: True,
+        },
         unique_id="dongle-1",
+        version=1,
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -868,7 +885,10 @@ async def test_config_entry_setup_registers_real_platform_entities(hass) -> None
         coordinator.async_config_entry_first_refresh = AsyncMock()
         return coordinator
 
-    def live_factory(_hass, runtime, _entry, _interval):
+    live_intervals: list[float] = []
+
+    def live_factory(_hass, runtime, _entry, interval):
+        live_intervals.append(interval.total_seconds())
         coordinator = FakeCoordinator(runtime.data)
         coordinator.runtime = runtime
         coordinator.async_refresh = AsyncMock()
@@ -913,6 +933,10 @@ async def test_config_entry_setup_registers_real_platform_entities(hass) -> None
         await hass.async_block_till_done()
 
     assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.minor_version == 3
+    assert entry.data == {CONF_HOST: "inverter.local"}
+    assert entry.options == {CONF_INTERVAL: 45, CONF_MODBUS_TELEMETRY_FALLBACKS: True}
+    assert live_intervals == [45, 45, 45, 45]
 
     upgraded_registry_entry = er.async_get(hass).async_get(legacy_entity_id)
     assert upgraded_registry_entry is not None

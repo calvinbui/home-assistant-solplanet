@@ -16,6 +16,7 @@ import custom_components.solplanet as integration
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
+    CONF_MODBUS_TELEMETRY_FALLBACKS,
     DOMAIN,
     DONGLE_IDENTIFIER,
     INVERTER_IDENTIFIER,
@@ -29,12 +30,13 @@ from custom_components.solplanet.coordinator import SolplanetRuntimeData
 def _entry(*, interval: int = 60) -> SimpleNamespace:
     """Return the config-entry surface used by setup."""
     return SimpleNamespace(
-        data={CONF_HOST: "inverter.local", CONF_INTERVAL: interval},
+        data={CONF_HOST: "inverter.local"},
+        options={CONF_INTERVAL: interval},
         entry_id="entry-id",
         runtime_data=None,
         async_on_unload=Mock(),
         version=1,
-        minor_version=2,
+        minor_version=3,
     )
 
 
@@ -460,12 +462,13 @@ async def test_unload_entry_returns_platform_unload_result() -> None:
 
 @pytest.mark.asyncio
 async def test_migrate_entry_versions() -> None:
-    """Migration rejects future versions and upgrades pre-interval entries."""
+    """Migration rejects future versions and moves settings from data to options."""
     hass = _hass()
     future = SimpleNamespace(
         version=2,
         minor_version=0,
         data={},
+        options={},
         entry_id="future",
     )
     assert await integration.async_migrate_entry(hass, future) is False
@@ -474,21 +477,61 @@ async def test_migrate_entry_versions() -> None:
         version=1,
         minor_version=1,
         data={CONF_HOST: "inverter.local"},
+        options={},
         entry_id="old",
     )
     assert await integration.async_migrate_entry(hass, old) is True
     hass.config_entries.async_update_entry.assert_called_once_with(
         old,
-        data={CONF_HOST: "inverter.local", CONF_INTERVAL: 60},
+        data={CONF_HOST: "inverter.local"},
+        options={CONF_INTERVAL: 60, CONF_MODBUS_TELEMETRY_FALLBACKS: False},
+        version=1,
+        minor_version=3,
+    )
+
+    hass.config_entries.async_update_entry.reset_mock()
+    configured = SimpleNamespace(
         version=1,
         minor_version=2,
+        data={
+            CONF_HOST: "inverter.local",
+            CONF_MAC: "c0:48:2f:20:00:01",
+            CONF_INTERVAL: 30,
+            CONF_MODBUS_TELEMETRY_FALLBACKS: True,
+        },
+        options={},
+        entry_id="configured",
     )
+    assert await integration.async_migrate_entry(hass, configured) is True
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        configured,
+        data={CONF_HOST: "inverter.local", CONF_MAC: "c0:48:2f:20:00:01"},
+        options={CONF_INTERVAL: 30, CONF_MODBUS_TELEMETRY_FALLBACKS: True},
+        version=1,
+        minor_version=3,
+    )
+    assert configured.data[CONF_INTERVAL] == 30
+
+    hass.config_entries.async_update_entry.reset_mock()
+    existing_options = SimpleNamespace(
+        version=1,
+        minor_version=2,
+        data={CONF_HOST: "inverter.local", CONF_INTERVAL: 30},
+        options={CONF_INTERVAL: 120},
+        entry_id="existing-options",
+    )
+    assert await integration.async_migrate_entry(hass, existing_options) is True
+    assert hass.config_entries.async_update_entry.call_args.kwargs["options"] == {
+        CONF_INTERVAL: 120,
+        CONF_MODBUS_TELEMETRY_FALLBACKS: False,
+    }
 
     hass.config_entries.async_update_entry.reset_mock()
     current = SimpleNamespace(
         version=1,
-        minor_version=2,
-        data={CONF_INTERVAL: 30},
+        minor_version=3,
+        data={CONF_HOST: "inverter.local"},
+        options={CONF_INTERVAL: 30},
         entry_id="current",
     )
     assert await integration.async_migrate_entry(hass, current) is True

@@ -10,7 +10,7 @@ import probatio
 from homeassistant.config_entries import (
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.core import HomeAssistant
@@ -35,14 +35,7 @@ from .validation import normalize_mac_address
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_USER_DATA_SCHEMA = probatio.Schema(
-    {
-        probatio.Required(CONF_HOST): str,
-        probatio.Required(CONF_INTERVAL, default=DEFAULT_INTERVAL): probatio.All(
-            probatio.Coerce(int), probatio.Range(min=MIN_INTERVAL, max=MAX_INTERVAL)
-        ),
-    }
-)
+STEP_USER_DATA_SCHEMA = probatio.Schema({probatio.Required(CONF_HOST): str})
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
@@ -121,7 +114,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Solplanet."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     _discovered_data: dict[str, Any]
     _discovered_title: str
@@ -159,7 +152,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
         config_entry: SolplanetConfigEntry,
     ) -> SolplanetOptionsFlow:
         """Get the options flow for this handler."""
-        return SolplanetOptionsFlow(config_entry)
+        return SolplanetOptionsFlow()
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle reconfiguration of the integration."""
@@ -215,7 +208,7 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
         host = discovery_info.ip
         if (mac := normalize_mac_address(discovery_info.macaddress)) is None:
             return self.async_abort(reason="cannot_connect")
-        data = {CONF_HOST: host, CONF_INTERVAL: DEFAULT_INTERVAL}
+        data = {CONF_HOST: host}
 
         try:
             info = await validate_input(self.hass, data)
@@ -296,39 +289,24 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
 
 
-class SolplanetOptionsFlow(OptionsFlow):
+class SolplanetOptionsFlow(OptionsFlowWithReload):
     """Handle options flow for Solplanet."""
-
-    def __init__(self, config_entry: SolplanetConfigEntry) -> None:
-        """Initialize options flow."""
-        # HA exposes OptionsFlow.config_entry as a read-only property in newer versions.
-        # Store the entry on our own attribute.
-        self._config_entry = config_entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
-            # Update the config entry data with new interval
-            new_data = {
-                **self._config_entry.data,
-                CONF_INTERVAL: user_input[CONF_INTERVAL],
-                CONF_MODBUS_TELEMETRY_FALLBACKS: user_input.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
-            }
-            self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-            await self.hass.config_entries.async_reload(self._config_entry.entry_id)
-            return self.async_create_entry(title="", data={})
+            return self.async_create_entry(data=user_input)
 
-        # Show form with current interval value
-        current_interval = self._config_entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL)
+        options = self.config_entry.options
         schema = probatio.Schema(
             {
                 probatio.Required(
                     CONF_MODBUS_TELEMETRY_FALLBACKS,
-                    default=self._config_entry.data.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
+                    default=options.get(CONF_MODBUS_TELEMETRY_FALLBACKS, False),
                 ): bool,
-                probatio.Required(CONF_INTERVAL, default=current_interval): probatio.All(
-                    probatio.Coerce(int), probatio.Range(min=MIN_INTERVAL, max=MAX_INTERVAL)
-                ),
+                probatio.Required(
+                    CONF_INTERVAL, default=options.get(CONF_INTERVAL, DEFAULT_INTERVAL)
+                ): probatio.All(probatio.Coerce(int), probatio.Range(min=MIN_INTERVAL, max=MAX_INTERVAL)),
             }
         )
 
