@@ -7,6 +7,7 @@ from ipaddress import ip_address
 from typing import Any, override
 
 import probatio
+from aiohttp import ClientError
 from homeassistant.config_entries import (
     ConfigFlow,
     ConfigFlowResult,
@@ -17,18 +18,20 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from . import SolplanetConfigEntry
 from .api_adapter import SolplanetApiAdapter
-from .client import SolplanetClient
+from .client import BatterySchedule, ScheduleSlot, SolplanetClient
 from .const import (
+    BATTERY_IDENTIFIER,
     CONF_MODBUS_TELEMETRY_FALLBACKS,
     DOMAIN,
     DONGLE_IDENTIFIER,
 )
-from .validation import normalize_mac_address
+from .validation import coerce_schedule_int, normalize_mac_address
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -316,7 +319,21 @@ class SolplanetConfigFlow(ConfigFlow, domain=DOMAIN):
 class SolplanetOptionsFlow(OptionsFlowWithReload):
     """Handle options flow for Solplanet."""
 
+    def __init__(self) -> None:
+        """Initialize options flow."""
+        self._schedule: dict[str, Any] | None = None
+        self._day = "Mon"
+        self._draft: dict[str, Any] = {}
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Choose settings or the Custom schedule editor."""
+        options = ["settings"]
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if runtime is not None and runtime.api.version == "v2" and runtime.data[BATTERY_IDENTIFIER]:
+            options.append("custom_schedule")
+        return self.async_show_menu(step_id="init", menu_options=options)
+
+    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(data=user_input)
@@ -331,8 +348,168 @@ class SolplanetOptionsFlow(OptionsFlowWithReload):
         )
 
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=schema,
+        )
+
+    async def async_step_custom_schedule(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Choose the day to edit and read its saved values."""
+        if user_input is not None:
+            self._day = user_input["day"].capitalize()
+            try:
+                self._schedule = await self.config_entry.runtime_data.coordinator.get_battery_schedule()
+            except (
+                ClientError,
+                HomeAssistantError,
+                ConnectionError,
+                TimeoutError,
+                ValueError,
+                KeyError,
+                NotImplementedError,
+            ):
+                return self.async_abort(reason="schedule_unavailable")
+            return await self.async_step_edit_schedule()
+        return self.async_show_form(
+            step_id="custom_schedule",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required("day", default=self._day.lower()): selector.SelectSelector(
+                        {
+                            "options": [day.lower() for day in BatterySchedule.DAYS],
+                            "translation_key": "schedule_day",
+                        }
+                    ),
+                }
+            ),
+        )
+
+    async def async_step_edit_schedule(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Edit prefilled periods and shared power settings."""
+        assert self._schedule is not None
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                pin = coerce_schedule_int(user_input["pin"])
+                pout = coerce_schedule_int(user_input["pout"])
+                slots = [
+                    ScheduleSlot.from_time(row["start"], int(row["duration"]), row["mode"])
+                    for row in user_input["slots"]
+                ]
+                ScheduleSlot.validate_slots(slots)
+            except probatio.Invalid:
+                errors["base"] = "invalid_power"
+            except ValueError:
+                errors["base"] = "invalid_schedule"
+            else:
+                self._draft = {
+                    **user_input,
+                    "slots": slots,
+                    "pin": pin,
+                    "pout": pout,
+                    "copy_to": [day.capitalize() for day in user_input.get("copy_to", [])],
+                }
+                return await self.async_step_confirm_schedule()
+        defaults = user_input or {
+            "slots": [
+                {
+                    "start": f"{slot.start_hour:02d}:{slot.start_minute:02d}",
+                    "duration": str(slot.duration),
+                    "mode": slot.mode,
+                }
+                for slot in self._schedule["slots"][self._day]
+            ],
+            "pin": self._schedule["Pin"],
+            "pout": self._schedule["Pout"],
+            "copy_to": [],
+        }
+        slots_selector = selector.ObjectSelector(
+            {
+                "multiple": True,
+                "label_field": "start",
+                "description_field": "mode",
+                "translation_key": "schedule_slot",
+                "fields": {
+                    "start": {
+                        "required": True,
+                        "selector": {
+                            "select": {"options": [f"{h:02d}:{m:02d}" for h in range(24) for m in [0, 30]]}
+                        },
+                    },
+                    "duration": {
+                        "required": True,
+                        "selector": {"select": {"options": ["1", "2", "3", "4"]}},
+                    },
+                    "mode": {
+                        "required": True,
+                        "selector": {
+                            "select": {
+                                "options": ["charge", "discharge"],
+                                "translation_key": "schedule_operation",
+                            }
+                        },
+                    },
+                },
+            }
+        )
+        max_power = self.config_entry.runtime_data.coordinator.get_max_inverter_rate_w()
+        power = selector.NumberSelector(
+            {
+                "min": 0,
+                "max": max_power,
+                "step": 100,
+                "unit_of_measurement": "W",
+                "mode": selector.NumberSelectorMode.BOX,
+            }
+        )
+        return self.async_show_form(
+            step_id="edit_schedule",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required("slots", default=defaults["slots"]): slots_selector,
+                    probatio.Required("pin", default=defaults["pin"]): power,
+                    probatio.Required("pout", default=defaults["pout"]): power,
+                    probatio.Optional("copy_to", default=defaults["copy_to"]): selector.SelectSelector(
+                        {
+                            "options": [day.lower() for day in BatterySchedule.DAYS if day != self._day],
+                            "multiple": True,
+                            "translation_key": "schedule_day",
+                        }
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders={"day": self._day},
+        )
+
+    async def async_step_confirm_schedule(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Write only after confirmation and verify the device response."""
+        if user_input is not None:
+            assert self._schedule is not None
+            runtime = self.config_entry.runtime_data
+            try:
+                await runtime.coordinator.replace_battery_schedule_day(
+                    next(iter(runtime.data[BATTERY_IDENTIFIER])),
+                    self._day,
+                    self._draft["slots"],
+                    self._draft["pin"],
+                    self._draft["pout"],
+                    copy_to=self._draft.get("copy_to", []),
+                    expected=self._schedule["raw"],
+                )
+            except HomeAssistantError:
+                return self.async_abort(reason="schedule_save_failed")
+            return self.async_create_entry(title="", data=dict(self.config_entry.options))
+        summary = "\n".join(f"- {slot.human_readable()}" for slot in self._draft["slots"])
+        return self.async_show_form(
+            step_id="confirm_schedule",
+            data_schema=probatio.Schema({}),
+            description_placeholders={
+                "days": ", ".join([self._day, *self._draft.get("copy_to", [])]),
+                "slots": summary or "No periods (clear selected days)",
+                "pin": str(self._draft["pin"]),
+                "pout": str(self._draft["pout"]),
+            },
+            last_step=True,
         )
 
 

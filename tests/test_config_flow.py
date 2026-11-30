@@ -90,7 +90,9 @@ async def test_options_schema_has_no_polling_interval(hass) -> None:
     """The options form offers the Modbus fallback toggle and nothing else."""
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"})
     entry.add_to_hass(hass)
-    schema = (await hass.config_entries.options.async_init(entry.entry_id))["data_schema"]
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    form = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "settings"})
+    schema = form["data_schema"]
     assert schema({}) == {CONF_MODBUS_TELEMETRY_FALLBACKS: False}
     with pytest.raises(probatio.Invalid):
         schema({CONF_INTERVAL: 30})
@@ -755,7 +757,10 @@ async def test_options_flow_shows_current_value_and_updates_entry(hass, enabled:
     original_data = dict(entry.data)
     with patch.object(hass.config_entries, "async_schedule_reload", Mock()) as schedule_reload:
         form = await hass.config_entries.options.async_init(entry.entry_id)
-        assert form["type"] is FlowResultType.FORM
+        assert form["type"] is FlowResultType.MENU
+        form = await hass.config_entries.options.async_configure(
+            form["flow_id"], {"next_step_id": "settings"}
+        )
         assert form["data_schema"]({})[CONF_MODBUS_TELEMETRY_FALLBACKS] is not enabled
         result = await hass.config_entries.options.async_configure(
             form["flow_id"], {CONF_MODBUS_TELEMETRY_FALLBACKS: enabled}
@@ -764,6 +769,7 @@ async def test_options_flow_shows_current_value_and_updates_entry(hass, enabled:
     assert entry.options == {CONF_MODBUS_TELEMETRY_FALLBACKS: enabled}
     assert entry.data == original_data
     form = await hass.config_entries.options.async_init(entry.entry_id)
+    form = await hass.config_entries.options.async_configure(form["flow_id"], {"next_step_id": "settings"})
     assert form["data_schema"]({})[CONF_MODBUS_TELEMETRY_FALLBACKS] is enabled
     schedule_reload.assert_called_once_with(entry.entry_id)
 

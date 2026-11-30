@@ -398,7 +398,9 @@ def test_schedule_slot_conversion_and_display() -> None:
     }
     assert slot.human_readable() == "22:30 - 00:30 (discharge)"
     assert slot.human_readable("{mode}: {start}/{end}") == "discharge: 22:30/00:30"
-    slot.validate_duration()
+    with pytest.raises(ValueError, match="crosses midnight"):
+        slot.validate_duration()
+    ScheduleSlot(22, 0, 2, "discharge").validate_duration()
 
 
 def test_schedule_slot_to_raw_rejects_invalid_minute() -> None:
@@ -812,7 +814,7 @@ async def test_grid_status_deadline_cancels_request_and_releases_shared_queue() 
         deadline.reschedule(asyncio.get_running_loop().time())
         with pytest.raises(TimeoutError):
             await task
-    timeout.assert_called_once_with(3)
+    timeout.assert_called_once_with(8)
     assert cancelled.is_set()
     assert not queue.locked()
     client.post.assert_awaited_once()

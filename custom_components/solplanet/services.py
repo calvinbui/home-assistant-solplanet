@@ -18,39 +18,24 @@ from .coordinator import (
     SolplanetDataUpdateCoordinator,
     error_detail,
 )
+from .validation import coerce_schedule_int
 
 type ServiceTarget = Mapping[str, str | list[str]]
 type MeterPayload = dict[str, int]
 type MeterPayloadValidator = Callable[[SolplanetDataUpdateCoordinator, MeterPayload], None]
 
 
-def _coerce_schedule_int(value: object) -> int:
-    """Coerce integral schedule values without truncating fractions or accepting booleans."""
-    if isinstance(value, bool):
-        raise probatio.Invalid("Expected an integer")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError as err:
-            raise probatio.Invalid("Expected an integer") from err
-    raise probatio.Invalid("Expected an integer")
-
-
 _REPLACE_SCHEDULE_SLOT_SCHEMA = probatio.Schema(
     {
-        probatio.Required("start_hour"): probatio.All(_coerce_schedule_int, probatio.Range(min=0, max=23)),
-        probatio.Required("start_minute"): probatio.All(_coerce_schedule_int, probatio.In([0, 30])),
-        probatio.Required("duration"): probatio.All(_coerce_schedule_int, probatio.Range(min=1, max=4)),
+        probatio.Required("start_hour"): probatio.All(coerce_schedule_int, probatio.Range(min=0, max=23)),
+        probatio.Required("start_minute"): probatio.All(coerce_schedule_int, probatio.In([0, 30])),
+        probatio.Required("duration"): probatio.All(coerce_schedule_int, probatio.Range(min=1, max=4)),
         probatio.Required("mode"): probatio.In(["charge", "discharge"]),
     }
 )
 
 _SCHEDULE_POWER_SCHEMA = probatio.All(
-    _coerce_schedule_int,
+    coerce_schedule_int,
     probatio.Range(min=0, max=10000),
 )
 

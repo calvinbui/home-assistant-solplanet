@@ -14,6 +14,33 @@ Use the battery's **Work mode** entity to choose how it operates. Only select a 
 
 Our integration can select all five modes, but your hardware may not support every mode. It manages Custom mode schedule slots directly; it does not expose the Solplanet app's full Time of Use configuration.
 
+## Edit A Custom Schedule
+
+Open **Settings > Devices & services > Solplanet > Configure > Edit Custom schedule**.
+Select a day to load its saved settings. You can add, edit or remove periods and copy
+that day's periods to other days. Review the changes, then confirm to save.
+
+Removing all periods clears the selected days. Days you do not select keep their
+periods. Charging and discharging power settings apply to the whole week.
+
+Before saving, the integration reads the schedule again. If it has changed since
+opening the editor, saving is stopped. Reopen the editor to load the current settings.
+After saving, the integration reads the schedule back and checks it against your changes.
+It reports an error if the check fails.
+
+The editor does not change the work mode. It edits the Custom schedule only.
+Polling and Modbus options are under **Configure > Polling and Modbus options**.
+
+## View A Custom Schedule
+
+On the battery device page, open **Diagnostic > Custom schedule today**.
+The value shows the number of periods for today. Open **Menu > Details** to see
+the periods, weekly schedule and charging and discharging power settings.
+
+This sensor is available in Custom mode and shows **Unavailable** in other modes.
+It updates the day at local midnight using the saved schedule, without a device read.
+To edit the schedule, use **Configure > Edit Custom schedule** on the integration page.
+
 ## Create A Custom Schedule
 
 Custom mode is useful when you want to charge during a cheap tariff, discharge during an expensive period, or prepare the battery for a planned export window.
@@ -23,9 +50,9 @@ For the ASW008K/010K-SH, Solplanet documents that the inverter operates in Self-
 The ASW008K/010K-SH manual also says Custom mode requires the Ai-Dongle to maintain its normal network connection. App-only operation means Home Assistant is not required; it does not mean the dongle can be removed or left disconnected. Requirements for other models may differ.
 
 1. Open the battery device in Home Assistant.
-2. Set **Schedule Input Power** to the charging power you want in watts.
-3. Set **Schedule Output Power** to the discharging power you want in watts.
-4. Set **Work mode** to **Custom mode**.
+2. Check the saved periods in **Custom schedule today** or the schedule editor.
+3. Select **Custom mode** under **Work mode**.
+4. Set **Schedule Input Power** and **Schedule Output Power** in watts. These controls are available only in Custom mode.
 5. Open **Developer Tools > Actions**.
 6. Select **Solplanet: Set Schedule Slots**.
 7. Target the battery's **Schedule Configured** binary sensor.

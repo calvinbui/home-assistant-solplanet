@@ -369,3 +369,40 @@ async def test_registered_entities_are_kept_when_the_device_has_no_data() -> Non
     assert "bat-1_led_color" in [
         d.key for d in select.create_battery_entities_description(coordinator, "bat-1")
     ]
+
+
+@pytest.mark.parametrize(
+    "battery_type, mode, expected",
+    [
+        (1, 4, True),
+        (1, 2, False),
+        (1, 3, False),
+        (1, 5, False),
+        (2, 1, False),
+        (2, 4, False),
+        (None, None, False),
+    ],
+)
+def test_schedule_power_available_only_in_custom_mode(battery_type, mode, expected) -> None:
+    coordinator = FakeCoordinator()
+    info = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["info"]
+    info.type = battery_type
+    info.mod_r = mode
+    descriptions = number.create_battery_entities_description(coordinator, "bat-1")
+    for description in descriptions:
+        entity = number.SolplanetNumber(description, "bat-1", coordinator)
+        if description.data_field_data_type == "schedule":
+            assert entity.available is expected
+            info.mod_r = 4
+            info.type = 1
+            assert entity.available
+            info.type = battery_type
+            info.mod_r = mode
+        else:
+            assert entity.available
+        coordinator.last_update_success = False
+        assert not entity.available
+        coordinator.last_update_success = True
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["info"] = None
+    schedule = next(d for d in descriptions if d.data_field_data_type == "schedule")
+    assert not number.SolplanetNumber(schedule, "bat-1", coordinator).available

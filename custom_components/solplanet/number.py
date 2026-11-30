@@ -49,6 +49,17 @@ class SolplanetNumber(SolplanetEntity, NumberEntity):
 
     @property
     @override
+    def available(self) -> bool:
+        """Schedule power applies only to Custom mode."""
+        if not super().available:
+            return False
+        if self.entity_description.data_field_data_type != "schedule":
+            return True
+        info = self.coordinator.data[BATTERY_IDENTIFIER][self._isn].get("info")
+        return getattr(info, "type", None) == 1 and getattr(info, "mod_r", None) == 4
+
+    @property
+    @override
     def native_max_value(self) -> float:
         """Return max value.
 

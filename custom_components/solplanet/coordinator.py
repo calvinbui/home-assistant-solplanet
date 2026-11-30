@@ -538,6 +538,14 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
+    async def get_battery_schedule(self) -> dict[str, Any]:
+        """Read a complete schedule before opening the editor."""
+        async with self.runtime.coordinator_lock:
+            schedule = await self.__api.get_schedule()
+        if not _is_complete_raw_schedule(schedule.get("raw")):
+            raise ValueError("The inverter returned an empty or malformed schedule")
+        return schedule
+
     async def replace_battery_schedule_day(
         self,
         sn: str,
@@ -545,6 +553,9 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         slots: list[ScheduleSlot],
         pin: int | None = None,
         pout: int | None = None,
+        *,
+        copy_to: list[str] | None = None,
+        expected: dict[str, Any] | None = None,
     ) -> None:
         """Replace one day using a fresh schedule and write the full update once."""
         try:
@@ -555,10 +566,15 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 if not _is_complete_raw_schedule(raw_schedule):
                     raise ValueError("The inverter returned an empty or malformed schedule")
 
+                if expected is not None and raw_schedule != expected:
+                    raise ValueError("The schedule changed. Reopen the editor to load the latest values.")
+
                 new_slots = {
                     schedule_day: list(current_slots[schedule_day]) for schedule_day in BatterySchedule.DAYS
                 }
                 new_slots[day] = list(slots)
+                for copy_day in copy_to or []:
+                    new_slots[copy_day] = list(slots)
 
                 encoded_schedule = BatterySchedule.encode_schedule(
                     new_slots,
@@ -567,6 +583,20 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 )
                 _LOGGER.debug("Replacing schedule day %s for %s", day, sn)
                 await self.__api.set_schedule_slots(encoded_schedule)
+                if expected is not None:
+                    verified = await self.__api.get_schedule()
+                    if (
+                        not _is_complete_raw_schedule(verified.get("raw"))
+                        or any(
+                            verified["slots"][schedule_day] != new_slots[schedule_day]
+                            for schedule_day in BatterySchedule.DAYS
+                        )
+                        or (verified["Pin"], verified["Pout"])
+                        != (encoded_schedule["Pin"], encoded_schedule["Pout"])
+                    ):
+                        raise ValueError(
+                            "The saved schedule could not be verified. Read it again before retrying."
+                        )
             self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
         except NotImplementedError as err:
             raise HomeAssistantError(

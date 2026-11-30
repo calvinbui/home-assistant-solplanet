@@ -12,6 +12,9 @@ Primary power, energy, state-of-charge, control, warning, and error entities are
 
 Use the inverter device to monitor power, production, frequency, temperatures, working hours, errors, and phase or MPPT values. Supported systems also have a **Power** configuration switch.
 
+The **Warning** sensor shows the warning description and code. If the code has no
+known description, it shows the code. Missing readings show **Unknown**.
+
 Turning off **Power** can stop the inverter. Keep this switch away from general-purpose dashboards and automations unless you deliberately need it.
 
 On V2 systems, **Grid status** shows whether the inverter is connected to the grid.
@@ -19,7 +22,7 @@ It is only created once the inverter reports it. If this reading is missing, you
 integration's **Configure** options. This is off by default and does not affect
 existing settings reads.
 
-When needed, the fallback adds a read to each inverter poll, with a 3-second deadline.
+When needed, the fallback adds a read to each inverter poll, with an 8-second deadline.
 After three consecutive failed reads, it pauses for 10 minutes. Each failed recovery
 probe starts another 10-minute pause. Unsupported reads stop until the integration
 is reloaded or the option is turned off and back on. Failed or skipped reads show
@@ -41,6 +44,12 @@ Common controls include:
 - **Power** and **Sleep**
 - **Schedule Configured**
 
+**Schedule Input Power** and **Schedule Output Power** are available only in
+**Custom mode**. To edit the schedule, open **Configure > Edit Custom schedule**
+on the integration page. To view it, open **Custom schedule today > Menu > Details**
+under **Diagnostic** on the battery device page. The schedule actions are also
+available under **Developer Tools > Actions**.
+
 Supported ASW5120-LB-G3 and RV5120-LB-G3 batteries also expose LED colour and brightness controls.
 
 The inverter **Power** switch, the battery **Power** and **Sleep** switches, and the LED controls are
@@ -53,6 +62,16 @@ Changing **Power**, **Sleep**, or state-of-charge settings affects battery opera
 ### Meter
 
 Use the main meter device to monitor grid power, voltage, current, power factor, and imported or exported energy. On supported V2 systems, the diagnostic **Power limit control** entity shows whether control is **Disabled**, **Limit power**, **Limit current**, or **Zero power**.
+
+Meters that report separate phase readings provide **AC phase voltage**,
+**AC phase current** and **AC phase power**. Some meters also report **Frequency**.
+These readings use the existing meter polling interval. If a sensor is disabled,
+enable it from the meter's entity list. The phase readings include the meter's
+timestamp in `meter_sample_time`. Missing or unsupported readings show **Unknown**.
+
+The **Sample time** sensor shows the timestamp reported by an inverter, battery
+or legacy main meter. If the sensor is disabled, enable it from the device's
+entity list. Times without a timezone use Home Assistant's configured timezone.
 
 A discovered sub-meter may appear as a device without entities. We currently expose live V2 readings and power-limit controls only for the main meter.
 

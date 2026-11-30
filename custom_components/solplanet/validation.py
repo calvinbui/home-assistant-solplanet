@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import probatio
 from homeassistant.helpers.device_registry import format_mac
 
 _BATTERY_ZERO_STUB_FIELDS = (
@@ -83,3 +84,19 @@ def retain_previous_battery_energy_values(
         retained.append(field)
 
     return tuple(retained), tuple(confirmed)
+
+
+def coerce_schedule_int(value: object) -> int:
+    """Coerce integral schedule values without truncating fractions or accepting booleans."""
+    if isinstance(value, bool):
+        raise probatio.Invalid("Expected an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError as err:
+            raise probatio.Invalid("Expected an integer") from err
+    raise probatio.Invalid("Expected an integer")

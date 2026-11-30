@@ -202,6 +202,7 @@ class FakeEntry:
             coordinator=coordinator,
             api=SimpleNamespace(version=version),
             inverter_coordinator=coordinator,
+            meter_coordinator=None,
         )
         self.unloads: list = []
 

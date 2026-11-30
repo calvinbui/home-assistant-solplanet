@@ -43,6 +43,13 @@
     "step": {
       "init": {
         "title": "Configure Solplanet",
+        "menu_options": {
+          "settings": "Polling and Modbus options",
+          "custom_schedule": "Edit Custom schedule"
+        }
+      },
+      "settings": {
+        "title": "Configure Solplanet",
         "description": "Live data updates every 60 seconds. Device metadata and settings update hourly.",
         "data": {
           "modbus_telemetry_fallbacks": "Enable Modbus telemetry fallbacks"
@@ -50,7 +57,36 @@
         "data_description": {
           "modbus_telemetry_fallbacks": "Use Modbus to read missing sensor data."
         }
+      },
+      "custom_schedule": {
+        "title": "Custom schedule",
+        "description": "Choose a day to load its current periods from the device.",
+        "data": {
+          "day": "Day"
+        }
+      },
+      "edit_schedule": {
+        "title": "Edit {day}",
+        "description": "Add, change, or remove periods. Charging and discharging power are shared by the whole week. Changes are applied only after the next confirmation.",
+        "data": {
+          "slots": "Periods",
+          "pin": "Charging power (W)",
+          "pout": "Discharging power (W)",
+          "copy_to": "Copy these periods to other days"
+        }
+      },
+      "confirm_schedule": {
+        "title": "Save Custom schedule",
+        "description": "Days: {days}\n\n{slots}\n\nCharging power: {pin} W. Discharging power: {pout} W.\n\nSaving takes effect immediately if Custom mode is active. The operating mode will not be changed."
       }
+    },
+    "error": {
+      "invalid_schedule": "Use up to six non-overlapping periods, each contained within one day.",
+      "invalid_power": "Use whole watts for charging and discharging power."
+    },
+    "abort": {
+      "schedule_unavailable": "The current schedule could not be read. Nothing was changed.",
+      "schedule_save_failed": "The schedule changed elsewhere, the write failed, or readback did not match. Reopen the editor and check the device schedule before retrying."
     }
   },
   "exceptions": {
@@ -173,9 +209,12 @@
       "led_color": { "name": "LED color" }
     },
     "sensor": {
+      "custom_schedule_today": { "name": "Custom schedule today" },
       "inverter_status": { "name": "Inverter status" },
       "error_code": { "name": "Error code" },
       "frequency": { "name": "Frequency" },
+      "sample_time": { "name": "Sample time" },
+      "warning_code": { "name": "Warning" },
       "power": { "name": "Power" },
       "apparent_power": { "name": "Apparent power" },
       "reactive_power": { "name": "Reactive power" },
@@ -262,6 +301,32 @@
       "inverter_power": { "name": "Power" },
       "battery_power": { "name": "Power" },
       "battery_sleep": { "name": "Sleep" }
+    }
+  },
+  "selector": {
+    "schedule_day": {
+      "options": {
+        "mon": "Monday",
+        "tus": "Tuesday",
+        "wen": "Wednesday",
+        "thu": "Thursday",
+        "fri": "Friday",
+        "sat": "Saturday",
+        "sun": "Sunday"
+      }
+    },
+    "schedule_slot": {
+      "fields": {
+        "start": { "name": "Start time" },
+        "duration": { "name": "Duration (hours)" },
+        "mode": { "name": "Operation" }
+      }
+    },
+    "schedule_operation": {
+      "options": {
+        "charge": "Charge",
+        "discharge": "Discharge"
+      }
     }
   }
 }

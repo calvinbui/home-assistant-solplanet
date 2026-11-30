@@ -479,11 +479,9 @@ class ScheduleSlot:
 
     def validate_duration(self) -> None:
         """Validate slot duration doesn't cross midnight."""
-        end_hour = self.start_hour + self.duration
-        if end_hour > 24:
-            raise ValueError(
-                f"Slot ending at {end_hour}:00 crosses midnight. At {self.start_hour}:00 max duration is {24 - self.start_hour} hours"
-            )
+        end_minutes = (self.start_hour + self.duration) * 60 + self.start_minute
+        if end_minutes > 24 * 60:
+            raise ValueError("Slot crosses midnight; split it into periods on separate days")
 
     @staticmethod
     def validate_slots(slots: list[ScheduleSlot]) -> None:
@@ -1071,7 +1069,7 @@ class SolplanetApiV2(ModbusApiMixin):
 
     async def get_grid_status(self, device_address: int) -> int | None:
         """Read the V2 inverter's grid connection status from input register 31391."""
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(8):
             status = await self.modbus_read_input_registers(
                 data_type=DataType.U16,
                 device_address=device_address,

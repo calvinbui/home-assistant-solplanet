@@ -27,7 +27,7 @@ def _catalog() -> dict[str, list]:
     coordinator = FakeCoordinator()
     legacy_meter = "legacy-meter"
     coordinator.data[METER_IDENTIFIER][legacy_meter] = {
-        "data": SimpleNamespace(pac=1, iet=2, oet=3, itd=4, otd=5),
+        "data": SimpleNamespace(pac=1, iet=2, oet=3, itd=4, otd=5, vac_phs=[2300, 2310, 2320]),
         "info": {},
     }
     legacy_submeter = "legacy-submeter"
@@ -81,7 +81,6 @@ def test_translation_catalogs_are_complete_and_placeholders_match() -> None:
         "en": _load_json(COMPONENT_DIR / "translations" / "en.json")["entity"],
         "strings": _load_json(COMPONENT_DIR / "strings.json")["entity"],
     }
-    assert "entity" not in _load_json(COMPONENT_DIR / "translations" / "pl.json")
 
     for domain, descriptions in _catalog().items():
         expected_keys = {description.translation_key for description in descriptions}
@@ -106,6 +105,43 @@ def test_repair_issue_translations_match_the_raised_placeholders() -> None:
     confirm = issue["fix_flow"]["step"]["confirm"]
     assert confirm["title"] == issue["title"]
     assert set(re.findall(r"\{([^{}]+)\}", confirm["description"])) == {"interval", "name", "url"}
+
+
+def test_new_schedule_and_sensor_english_translations() -> None:
+    """New English labels have valid keys and matching placeholders."""
+    source = _load_json(COMPONENT_DIR / "strings.json")
+
+    def leaves(value, path=()):
+        if isinstance(value, dict):
+            return {
+                key: text
+                for name, child in value.items()
+                for key, text in leaves(child, (*path, name)).items()
+            }
+        return {path: value}
+
+    required = leaves(
+        {
+            "options": source["options"],
+            "selector": source["selector"],
+            "entity": {
+                "sensor": {
+                    key: source["entity"]["sensor"][key]
+                    for key in ("sample_time", "warning_code", "custom_schedule_today")
+                }
+            },
+        }
+    )
+    source_leaves = leaves(source)
+    catalog = _load_json(COMPONENT_DIR / "translations" / "en.json")
+    for definition in catalog["selector"].values():
+        assert all(re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", key) for key in definition.get("options", {}))
+    translated = leaves(catalog)
+    assert required.keys() <= translated.keys()
+    for key, value in translated.items():
+        assert key in source_leaves
+        assert isinstance(value, str) and value.strip()
+        assert set(re.findall(r"\{([^{}]+)\}", value)) == set(re.findall(r"\{([^{}]+)\}", source_leaves[key]))
 
 
 def test_exception_translation_catalogs_are_complete() -> None:
@@ -224,6 +260,7 @@ def test_categories_and_default_enablement_follow_entity_policy() -> None:
     disabled_diagnostics = {
         "temperature",
         "total_working_hours",
+        "sample_time",
         "battery_temperature",
         "network_mode",
         "wifi_ssid",
@@ -239,6 +276,7 @@ def test_categories_and_default_enablement_follow_entity_policy() -> None:
     enabled_actionable = {
         "inverter_status",
         "error_code",
+        "warning_code",
         "warnings",
         "communication_status",
         "battery_status",
