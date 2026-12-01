@@ -23,6 +23,7 @@ from custom_components.solplanet.client import (
     GetMeterDataResponse,
     InvalidBatterySocRangeError,
     ScheduleSlot,
+    SolplanetApiV2,
 )
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
@@ -654,7 +655,8 @@ async def test_battery_api_writes_and_errors(
     """Schedule power setters delegate, publish the read-back, and normalize V1 errors."""
     _, api, runtime, coordinator = _base_coordinator()
     runtime.data[BATTERY_IDENTIFIER] = {"bat": {"schedule": {"Pin": 1000}}, "bat-2": {}}
-    read_back = {"raw": {}, "slots": {}, "Pin": 2500, "Pout": 3000}
+    raw = {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 2500, "Pout": 3000}
+    read_back = {"raw": raw, "slots": BatterySchedule.decode_schedule(raw), "Pin": 2500, "Pout": 3000}
     api.get_schedule.return_value = read_back
 
     await getattr(coordinator, method_name)(*arguments)
@@ -685,18 +687,23 @@ async def test_battery_api_writes_and_errors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "read_back",
-    [{"raw": {}, "slots": {}, "Pin": 1000, "Pout": 900}, RuntimeError("offline")],
-    ids=["read-back-shows-the-old-value", "read-back-fails"],
+    "raw",
+    [
+        {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900},
+        {"Pin": 2500},
+        RuntimeError("offline"),
+    ],
+    ids=["read-back-shows-the-old-value", "only-written-field-present", "read-back-fails"],
 )
 async def test_schedule_write_without_a_usable_read_back_requests_a_metadata_refresh(
-    read_back: dict | Exception,
+    raw: dict | Exception,
 ) -> None:
     """The write still succeeds; the cache is left for a full refresh to bring up to date."""
     _, api, runtime, coordinator = _base_coordinator()
     cached = {"Pin": 1000}
     runtime.data[BATTERY_IDENTIFIER] = {"bat": {"schedule": cached}}
-    api.get_schedule.side_effect = [read_back]
+    api.client.get.side_effect = [raw]
+    api.get_schedule = SolplanetApiV2(api.client).get_schedule
 
     await coordinator.set_battery_schedule_pin("bat", 2500)
 

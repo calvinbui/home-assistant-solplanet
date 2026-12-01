@@ -521,6 +521,11 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         except Exception as err:
             _LOGGER.debug("Failed reading back the battery schedule: %s", err, exc_info=True)
             return None
+        # The decoder fills missing days and powers with empty slots and zero.
+        # Only publish those defaults if the dongle actually reported them.
+        if not _is_complete_raw_schedule(schedule.get("raw")):
+            _LOGGER.debug("Battery schedule read-back is incomplete")
+            return None
         if any(schedule.get(key) != value for key, value in written.items()):
             _LOGGER.debug("Battery schedule read-back does not show the written values: %s", written)
             return None
