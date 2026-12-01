@@ -17,6 +17,7 @@ from .coordinator import (
     SolplanetConfigEntry,
     SolplanetDataUpdateCoordinator,
     error_detail,
+    validate_meter_write_target,
 )
 
 type ServiceTarget = Mapping[str, str | list[str]]
@@ -245,19 +246,14 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="meter_power_limit_unsupported_v1"
                 )
-            meter = coordinator.data[METER_IDENTIFIER][isn]
-            # Meter commands address the gateway's current main meter, not a serial.
-            if isn in coordinator.runtime.missed_inventory_reads.get(METER_IDENTIFIER, {}):
-                raise _invalid_target(isn)
-            if meter.get("is_submeter") or ("app_info" in meter and "app_data" not in meter):
-                raise _invalid_target(isn)
+            validate_meter_write_target(coordinator.runtime, isn)
             if validator is not None:
                 validator(coordinator, payload)
-        for coordinator in dict(meters):
+        for coordinator, isn in dict(meters).items():
             if compatibility:
-                await coordinator.set_compatibility_meter_power_limit(payload)
+                await coordinator.set_compatibility_meter_power_limit(payload, sn=isn)
             else:
-                await coordinator.set_meter_power_limit(payload)
+                await coordinator.set_meter_power_limit(payload, sn=isn)
 
     async def set_meter_limit_power(call: ServiceCall) -> None:
         """Configure meter power limit mode (ctrlType=0)."""

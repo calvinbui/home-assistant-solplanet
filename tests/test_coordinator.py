@@ -496,11 +496,36 @@ async def test_dongle_operations() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["set_meter_power_limit", "set_compatibility_meter_power_limit"])
+@pytest.mark.parametrize("retained", [False, True], ids=["removed", "retained"])
+async def test_queued_meter_write_rechecks_target(method: str, retained: bool) -> None:
+    """A refresh that replaces the main meter ahead of a queued write prevents the POST."""
+    _, api, runtime, coordinator = _base_coordinator()
+    meters = runtime.data[METER_IDENTIFIER]
+    meters["old"] = {"app_info": {}, "app_data": {}}
+    async with runtime.coordinator_lock:
+        write = asyncio.create_task(getattr(coordinator, method)({"target": 500}, sn="old"))
+        await asyncio.sleep(0)
+        assert not write.done()
+        meters["replacement"] = {}
+        if retained:
+            runtime.missed_inventory_reads[METER_IDENTIFIER] = {"old": 1}
+        else:
+            del meters["old"]
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await write
+    _assert_translated_exception(exc_info.value, "invalid_action_target", {"target": "old"})
+    api.client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_meter_power_limit_write() -> None:
     """Meter power-limit writes validate both protocol and response."""
     _, api, runtime, coordinator = _base_coordinator()
     api.client.post.return_value = {"cmd": "set_meter_rsp", "status": 200}
-    await coordinator.set_meter_power_limit({"enable": 1})
+    runtime.data[METER_IDENTIFIER]["main"] = {}
+    await coordinator.set_meter_power_limit({"enable": 1}, sn="main")
     api.client.post.assert_awaited_once_with(
         "setting.cgi",
         {"cmd": "set_meter_req", "payload": {"enable": 1}},
@@ -510,7 +535,7 @@ async def test_meter_power_limit_write() -> None:
 
     api.client.post.return_value = {"status": 500}
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_meter_power_limit({})
+        await coordinator.set_meter_power_limit({}, sn="main")
     _assert_translated_exception(
         exc_info.value,
         "unexpected_meter_response",
@@ -518,7 +543,7 @@ async def test_meter_power_limit_write() -> None:
     )
     api.client.post.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_meter_power_limit({})
+        await coordinator.set_meter_power_limit({}, sn="main")
     _assert_translated_exception(
         exc_info.value,
         "set_meter_power_limit_failed",
@@ -529,13 +554,13 @@ async def test_meter_power_limit_write() -> None:
         request_info=Mock(), history=(), status=404, message="Not Found"
     )
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_meter_power_limit({})
+        await coordinator.set_meter_power_limit({}, sn="main")
     _assert_translated_exception(exc_info.value, "meter_power_limit_unavailable")
 
     response_error = ClientResponseError(request_info=Mock(), history=(), status=500, message="Server Error")
     api.client.post.side_effect = response_error
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_meter_power_limit({})
+        await coordinator.set_meter_power_limit({}, sn="main")
     _assert_translated_exception(
         exc_info.value,
         "set_meter_power_limit_failed",
@@ -544,7 +569,7 @@ async def test_meter_power_limit_write() -> None:
 
     _, _, _, v1_coordinator = _base_coordinator(version="v1")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await v1_coordinator.set_meter_power_limit({})
+        await v1_coordinator.set_meter_power_limit({}, sn="main")
     _assert_translated_exception(exc_info.value, "meter_power_limit_unsupported_v1")
 
 
@@ -555,7 +580,8 @@ async def test_compatibility_meter_power_limit_write() -> None:
     payload = {"regulate": 10, "target": 500}
     api.client.post.return_value = {"dat": "ok"}
 
-    await coordinator.set_compatibility_meter_power_limit(payload)
+    runtime.data[METER_IDENTIFIER]["main"] = {}
+    await coordinator.set_compatibility_meter_power_limit(payload, sn="main")
 
     api.client.post.assert_awaited_once_with(
         "setting.cgi",
@@ -566,7 +592,7 @@ async def test_compatibility_meter_power_limit_write() -> None:
 
     api.client.post.return_value = {"dat": "error"}
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_compatibility_meter_power_limit(payload)
+        await coordinator.set_compatibility_meter_power_limit(payload, sn="main")
     _assert_translated_exception(
         exc_info.value,
         "unexpected_meter_response",
@@ -575,7 +601,7 @@ async def test_compatibility_meter_power_limit_write() -> None:
 
     api.client.post.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_compatibility_meter_power_limit(payload)
+        await coordinator.set_compatibility_meter_power_limit(payload, sn="main")
     _assert_translated_exception(
         exc_info.value,
         "set_meter_power_limit_failed",
@@ -584,7 +610,7 @@ async def test_compatibility_meter_power_limit_write() -> None:
 
     _, _, _, v1_coordinator = _base_coordinator(version="v1")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await v1_coordinator.set_compatibility_meter_power_limit(payload)
+        await v1_coordinator.set_compatibility_meter_power_limit(payload, sn="main")
     _assert_translated_exception(exc_info.value, "meter_power_limit_unsupported_v1")
 
 

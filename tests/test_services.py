@@ -617,7 +617,8 @@ async def test_compatibility_meter_power_handler_builds_setmeter_payload() -> No
             "offset": 0,
             "target": 500,
             "abs": 0,
-        }
+        },
+        sn="meter-1",
     )
 
     await registry.handlers["set_compatibility_meter_power_limit"](

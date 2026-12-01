@@ -163,6 +163,22 @@ class SolplanetRuntimeData:
 type SolplanetConfigEntry = ConfigEntry[SolplanetRuntimeData]
 
 
+def validate_meter_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
+    """Gateway-wide meter commands may only target a currently listed main meter."""
+    meter = runtime.data[METER_IDENTIFIER].get(sn)
+    if (
+        meter is None
+        or sn in runtime.missed_inventory_reads.get(METER_IDENTIFIER, {})
+        or meter.get("is_submeter")
+        or ("app_info" in meter and "app_data" not in meter)
+    ):
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_action_target",
+            translation_placeholders={"target": sn},
+        )
+
+
 class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
     """Base coordinator for one Solplanet endpoint family."""
 
@@ -344,7 +360,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
-    async def set_meter_power_limit(self, payload: dict) -> None:
+    async def set_meter_power_limit(self, payload: dict, *, sn: str) -> None:
         """Set meter power limit / zero export configuration (V2 app-protocol).
 
         This is a generic wrapper around:
@@ -356,30 +372,30 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="meter_power_limit_unsupported_v1",
             )
 
-        try:
-            async with self.runtime.coordinator_lock:
+        async with self.runtime.coordinator_lock:
+            validate_meter_write_target(self.runtime, sn)
+            try:
                 rsp = await self.__api.client.post(
                     "setting.cgi",
                     {"cmd": "set_meter_req", "payload": payload},
                 )
-
-        except ClientResponseError as err:
-            if err.status == 404:
+            except ClientResponseError as err:
+                if err.status == 404:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="meter_power_limit_unavailable",
+                    ) from err
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
-                    translation_key="meter_power_limit_unavailable",
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
                 ) from err
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+            except Exception as err:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
+                ) from err
 
         # Expected success response:
         # {"cmd": "set_meter_rsp", "status": 200}
@@ -392,7 +408,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
 
         self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
 
-    async def set_compatibility_meter_power_limit(self, payload: dict) -> None:
+    async def set_compatibility_meter_power_limit(self, payload: dict, *, sn: str) -> None:
         """Set the simpler meter power-limit configuration used by some V2 firmware."""
         if self.__api.version != "v2":
             raise HomeAssistantError(
@@ -400,18 +416,19 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="meter_power_limit_unsupported_v1",
             )
 
-        try:
-            async with self.runtime.coordinator_lock:
+        async with self.runtime.coordinator_lock:
+            validate_meter_write_target(self.runtime, sn)
+            try:
                 rsp = await self.__api.client.post(
                     "setting.cgi",
                     {"device": 3, "action": "setmeter", "value": payload},
                 )
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+            except Exception as err:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
+                ) from err
 
         if not isinstance(rsp, dict) or rsp.get("dat") != "ok":
             raise HomeAssistantError(
