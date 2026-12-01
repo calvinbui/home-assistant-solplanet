@@ -147,6 +147,15 @@ class SolplanetRuntimeData:
         batteries[sn] = entry
         self.coordinator.async_update_listeners()
 
+    def store_battery_schedule(self, schedule: dict[str, Any]) -> None:
+        """Store a schedule read back after a write and notify the battery entities.
+
+        The schedule belongs to the gateway, so every battery shares it.
+        """
+        for entry in self.data[BATTERY_IDENTIFIER].values():
+            entry["schedule"] = schedule
+        self.coordinator.async_update_listeners()
+
     async def async_request_metadata_refresh(self) -> None:
         """Refresh settings and metadata after a write."""
         await self.coordinator.async_request_refresh()
@@ -499,6 +508,31 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             ) from err
         self.runtime.store_battery_info(sn, info)
 
+    async def _async_read_back_schedule(self, written: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the schedule read straight after a write, if it shows what was written.
+
+        Runs in the same gateway turn as the write, so only the schedule is read again instead
+        of the whole inventory and every setting. `written` holds the values the write set,
+        keyed like the result of `get_schedule`. None means the read failed or does not show
+        those values, and the caller falls back to a full metadata refresh.
+        """
+        try:
+            schedule = await self.__api.get_schedule()
+        except Exception as err:
+            _LOGGER.debug("Failed reading back the battery schedule: %s", err, exc_info=True)
+            return None
+        if any(schedule.get(key) != value for key, value in written.items()):
+            _LOGGER.debug("Battery schedule read-back does not show the written values: %s", written)
+            return None
+        return schedule
+
+    def _publish_schedule_read_back(self, schedule: dict[str, Any] | None) -> None:
+        """Store a schedule read-back, or request a metadata refresh when there is none."""
+        if schedule is None:
+            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+            return
+        self.runtime.store_battery_schedule(schedule)
+
     async def modify_battery_schedule(self, sn: str, modify: ScheduleModifier) -> None:
         """Apply a change to a freshly read schedule and write the result once.
 
@@ -523,7 +557,14 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 )
                 _LOGGER.debug("Encoded schedule: %s", raw_schedule)
                 await self.__api.set_schedule_slots(raw_schedule)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {
+                        "slots": {day: slots.get(day, []) for day in BatterySchedule.DAYS},
+                        "Pin": raw["Pin"],
+                        "Pout": raw["Pout"],
+                    }
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -567,7 +608,10 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 )
                 _LOGGER.debug("Replacing schedule day %s for %s", day, sn)
                 await self.__api.set_schedule_slots(encoded_schedule)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {"slots": new_slots, "Pin": encoded_schedule["Pin"], "Pout": encoded_schedule["Pout"]}
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -585,7 +629,10 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_power(pin, pout)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {key: value for key, value in (("Pin", pin), ("Pout", pout)) if value is not None}
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -603,7 +650,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_pin(pin)
-            await self.runtime.async_request_metadata_refresh()
+                schedule = await self._async_read_back_schedule({"Pin": pin})
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -621,7 +669,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_pout(pout)
-            await self.runtime.async_request_metadata_refresh()
+                schedule = await self._async_read_back_schedule({"Pout": pout})
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

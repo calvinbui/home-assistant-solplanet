@@ -88,7 +88,7 @@ Open **Settings > Devices & services > Solplanet** and select **Configure**. The
 
 ## How Often Data Updates
 
-The integration polls live inverter, battery, meter, and dongle-warning data every 60 seconds. Device inventory, identity, network details, schedules, and other settings refresh separately every hour. Supported setting changes also request a metadata refresh so their entities can update without waiting for the next hourly cycle.
+The integration polls live inverter, battery, meter, and dongle-warning data every 60 seconds. Device inventory, identity, network details, schedules, and other settings refresh separately every hour. Settings you change from Home Assistant update their entities without waiting for the next hourly cycle: battery configuration and schedule changes read back only what they changed, and other changes request a metadata refresh.
 
 The integration serializes all requests to the dongle, so its live-data pollers and writes do not overlap. After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts; it returns to 60 seconds after a successful update.
 
