@@ -1123,6 +1123,37 @@ async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in
 
 
 @pytest.mark.asyncio
+async def test_kept_devices_stay_listed_while_the_refresh_is_still_reading() -> None:
+    """A kept device must not vanish from the cache part-way through a refresh.
+
+    Home Assistant silently skips a service call to an entity that is unavailable at that moment.
+    """
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    coordinator = SolplanetMetadataUpdateCoordinator(HomeAssistant("/tmp"), runtime, _entry())
+    read = _inventory_reader(api, coordinator)
+    hybrid = GetInverterInfoItemResponse(isn="inv-1", mty=11)
+    other = GetInverterInfoItemResponse(isn="inv-2", mty=11)
+    listed: dict[str, list[bool]] = {"inverter": [], "battery": []}
+
+    async def reading_the_schedule() -> dict:
+        listed["inverter"].append("inv-1" in runtime.data[INVERTER_IDENTIFIER])
+        return {"raw": {}}
+
+    async def reading_the_meters(*_args: object) -> None:
+        listed["battery"].append("inv-1" in runtime.data[BATTERY_IDENTIFIER])
+        raise RuntimeError("no app protocol")
+
+    api.get_schedule.side_effect = reading_the_schedule
+    api.client.post.side_effect = reading_the_meters
+
+    await read(hybrid, other)
+    # The first inverter has no serial in this reply, so it and its battery are kept.
+    await read(GetInverterInfoItemResponse(mty=11), other)
+    assert listed == {"inverter": [True, True], "battery": [True, True]}
+
+
+@pytest.mark.asyncio
 async def test_metadata_keeps_an_inverter_missing_from_one_inventory_read() -> None:
     """An inverter left out of a reply keeps its entry, and so does its battery, after the new ones."""
     api = _api()

@@ -743,17 +743,21 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         if self.api.version == "v2":
             await self._async_update_dongle_metadata()
 
+        # Kept devices are restored as soon as their inventory is rebuilt, so they never
+        # disappear from the cache while the requests that follow are awaited.
         await self._async_update_inverter_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(INVERTER_IDENTIFIER, previous)
         await self._async_update_battery_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(BATTERY_IDENTIFIER, previous)
         await self._async_update_meter_metadata(inverter_info.inv)
-        self._keep_devices_missing_from_inventory(previous)
+        self._keep_devices_missing_from_inventory(METER_IDENTIFIER, previous)
         self._new_device_ids = {
             device_type: devices.keys() - previous[device_type].keys()
             for device_type, devices in self.runtime.data.items()
             if devices.keys() - previous[device_type].keys()
         }
 
-    def _keep_devices_missing_from_inventory(self, previous: SolplanetData) -> None:
+    def _keep_devices_missing_from_inventory(self, device_type: str, previous: SolplanetData) -> None:
         """Keep a known device until several inventory reads in a row leave it out.
 
         The dongle can answer the inventory request with a reply that omits a device, or that
@@ -763,35 +767,34 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         Inverters and batteries can still be polled by serial. Meter endpoints lack a serial
         selector, so only meters in the latest successful inventory receive live readings.
         """
-        for device_type in (INVERTER_IDENTIFIER, BATTERY_IDENTIFIER, METER_IDENTIFIER):
-            current = self.runtime.data[device_type]
-            if current is previous[device_type]:
-                # No fresh inventory for this endpoint; preserve its last decision.
+        current = self.runtime.data[device_type]
+        if current is previous[device_type]:
+            # No fresh inventory for this endpoint; preserve its last decision.
+            return
+        missed = self.runtime.missed_inventory_reads.get(device_type, {})
+        still_missed: dict[str, int] = {}
+        for device_id, entry in previous[device_type].items():
+            if device_id in current:
                 continue
-            missed = self.runtime.missed_inventory_reads.get(device_type, {})
-            still_missed: dict[str, int] = {}
-            for device_id, entry in previous[device_type].items():
-                if device_id in current:
-                    continue
-                count = missed.get(device_id, 0) + 1
-                if count >= MAX_MISSED_INVENTORY_READS:
-                    _LOGGER.info(
-                        "Solplanet %s %s was missing from %s inventory reads in a row and is removed",
-                        device_type,
-                        device_id,
-                        count,
-                    )
-                    continue
-                _LOGGER.debug(
-                    "Solplanet %s %s is missing from the inventory (%s of %s); keeping it",
+            count = missed.get(device_id, 0) + 1
+            if count >= MAX_MISSED_INVENTORY_READS:
+                _LOGGER.info(
+                    "Solplanet %s %s was missing from %s inventory reads in a row and is removed",
                     device_type,
                     device_id,
                     count,
-                    MAX_MISSED_INVENTORY_READS,
                 )
-                still_missed[device_id] = count
-                current[device_id] = entry
-            self.runtime.missed_inventory_reads[device_type] = still_missed
+                continue
+            _LOGGER.debug(
+                "Solplanet %s %s is missing from the inventory (%s of %s); keeping it",
+                device_type,
+                device_id,
+                count,
+                MAX_MISSED_INVENTORY_READS,
+            )
+            still_missed[device_id] = count
+            current[device_id] = entry
+        self.runtime.missed_inventory_reads[device_type] = still_missed
 
     async def _async_update_dongle_metadata(self) -> None:
         """Refresh dongle identity and network information."""
