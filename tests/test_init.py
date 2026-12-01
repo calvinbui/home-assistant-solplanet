@@ -399,7 +399,12 @@ async def test_battery_survives_bad_inventory_reads_and_returns_after_removal(
         device = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, "battery_INV-1"), entry.entry_id)
         if device is None:
             return set()
-        return {item.entity_id for item in er.async_entries_for_device(er.async_get(hass), device.id)}
+        return {
+            item.entity_id
+            for item in er.async_entries_for_device(
+                er.async_get(hass), device.id, include_disabled_entities=True
+            )
+        }
 
     api.get_inverter_info.return_value = inventory(11)
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)

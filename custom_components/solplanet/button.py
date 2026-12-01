@@ -17,7 +17,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import SolplanetConfigEntry
 from .const import DISCOVERY_SIGNAL, DONGLE_IDENTIFIER
 from .coordinator import SolplanetDataUpdateCoordinator
-from .entity import SolplanetEntity, SolplanetEntityDescription
+from .entity import SolplanetEntity, SolplanetEntityDescription, get_entity_unique_id
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -83,14 +83,17 @@ async def async_setup_entry(
     """Set up button entities for Solplanet from a config entry."""
     coordinator = entry.runtime_data.coordinator
 
-    known_device_ids = set(coordinator.data[DONGLE_IDENTIFIER])
-
     def _create_buttons(device_ids: set[str]) -> list[SolplanetButton]:
         buttons: list[SolplanetButton] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["button", DONGLE_IDENTIFIER, device_id]
             for description in create_dongle_entities_description(coordinator, device_id):
+                unique_id = get_entity_unique_id(description, device_id)
+                if unique_id in known_unique_ids:
+                    continue
                 button = SolplanetButton(description=description, isn=device_id, coordinator=coordinator)
-                button.async_on_registry_removal(partial(known_device_ids.discard, device_id))
+                button.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
+                known_unique_ids.add(unique_id)
                 buttons.append(button)
         return buttons
 
@@ -103,11 +106,7 @@ async def async_setup_entry(
         """Add buttons for dongles found after setup."""
         if config_entry_id != entry.entry_id or device_type != DONGLE_IDENTIFIER:
             return
-        new_device_ids = device_ids - known_device_ids
-        if not new_device_ids:
-            return
-        known_device_ids.update(new_device_ids)
-        async_add_entities(_create_buttons(new_device_ids))
+        async_add_entities(_create_buttons(device_ids))
 
     entry.async_on_unload(async_dispatcher_connect(hass, DISCOVERY_SIGNAL, _async_add_discovered_buttons))
-    async_add_entities(_create_buttons(known_device_ids))
+    async_add_entities(_create_buttons(set(coordinator.data[DONGLE_IDENTIFIER])))

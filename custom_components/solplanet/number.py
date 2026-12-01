@@ -164,11 +164,10 @@ async def async_setup_entry(
     """Set up number entities for Solplanet from a config entry."""
     coordinator = entry.runtime_data.coordinator
 
-    known_unique_ids: set[str] = set()
-
     def _create_numbers(device_ids: set[str]) -> list[SolplanetNumber]:
         new_numbers: list[SolplanetNumber] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["number", BATTERY_IDENTIFIER, device_id]
             for description in create_battery_entities_description(coordinator, device_id):
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:

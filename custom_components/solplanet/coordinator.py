@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -104,6 +105,12 @@ class SolplanetRuntimeData:
 
     api: SolplanetApiAdapter
     data: SolplanetData = field(default_factory=_empty_data)
+    # Key by (platform, device type, serial) so a removed device also forgets
+    # disabled entities, which never receive HA's entity removal callback.
+    known_entity_ids: defaultdict[tuple[str, str, str], set[str]] = field(
+        default_factory=lambda: defaultdict(set), init=False
+    )
+    missed_inventory_reads: dict[str, dict[str, int]] = field(default_factory=dict, init=False)
     coordinator_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     metadata_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
     inverter_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
@@ -674,7 +681,6 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     ) -> None:
         """Initialize the hourly metadata coordinator."""
         self._new_device_ids: dict[str, set[str]] = {}
-        self._missed_inventory_reads: dict[str, dict[str, int]] = {}
         super().__init__(
             hass,
             runtime,
@@ -712,7 +718,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     @override
     async def _async_update_runtime_data(self) -> None:
         """Refresh inventory and configuration data."""
-        previous = {device_type: dict(devices) for device_type, devices in self.runtime.data.items()}
+        previous = self.runtime.data.copy()
         inverter_info = await self.api.get_inverter_info()
         if not inverter_info.inv:
             raise RuntimeError("No inverters returned by the inventory endpoint")
@@ -724,6 +730,10 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         await self._async_update_battery_metadata(inverter_info.inv)
         await self._async_update_meter_metadata(inverter_info.inv)
         self._keep_devices_missing_from_inventory(previous)
+        for key in list(self.runtime.known_entity_ids):
+            _, device_type, device_id = key
+            if device_id not in self.runtime.data[device_type]:
+                del self.runtime.known_entity_ids[key]
         self._new_device_ids = {
             device_type: devices.keys() - previous[device_type].keys()
             for device_type, devices in self.runtime.data.items()
@@ -737,11 +747,15 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         does not mark a hybrid inverter as a storage model. Trusting one such reply removes the
         device and its entities from Home Assistant. The device therefore keeps its last entry
         until it has been missing from MAX_MISSED_INVENTORY_READS successful reads in a row.
-        Its live poller still reports it unavailable if it has really stopped answering.
+        Inverters and batteries can still be polled by serial. Meter endpoints lack a serial
+        selector, so only meters in the latest successful inventory receive live readings.
         """
         for device_type in (INVERTER_IDENTIFIER, BATTERY_IDENTIFIER, METER_IDENTIFIER):
             current = self.runtime.data[device_type]
-            missed = self._missed_inventory_reads.get(device_type, {})
+            if current is previous[device_type]:
+                # No fresh inventory for this endpoint; preserve its last decision.
+                continue
+            missed = self.runtime.missed_inventory_reads.get(device_type, {})
             still_missed: dict[str, int] = {}
             for device_id, entry in previous[device_type].items():
                 if device_id in current:
@@ -764,7 +778,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
                 )
                 still_missed[device_id] = count
                 current[device_id] = entry
-            self._missed_inventory_reads[device_type] = still_missed
+            self.runtime.missed_inventory_reads[device_type] = still_missed
 
     async def _async_update_dongle_metadata(self) -> None:
         """Refresh dongle identity and network information."""
@@ -1008,6 +1022,9 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         submeter_index: int | None,
     ) -> dict[str, Any] | None:
         """Build one legacy meter entry, probing live data on first discovery."""
+        if previous_entry is not None and "app_info" in previous_entry:
+            # The same serial can be rediscovered through a different protocol.
+            previous_entry = None
         entry = dict(previous_entry or {})
         entry["info"] = info
         model_code = (
@@ -1238,7 +1255,12 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
     @override
     async def _async_update_runtime_data(self) -> None:
         """Refresh app-protocol or legacy meter telemetry."""
-        entries = self.runtime.data[METER_IDENTIFIER]
+        # Both protocols address the current meter(s), not a retained serial.
+        # Never route a fresh reading to a device omitted by the last inventory.
+        retained = self.runtime.missed_inventory_reads.get(METER_IDENTIFIER, {})
+        entries = {
+            sn: entry for sn, entry in self.runtime.data[METER_IDENTIFIER].items() if sn not in retained
+        }
         app_meter_ids = [meter_id for meter_id, entry in entries.items() if "app_info" in entry]
 
         if app_meter_ids:
@@ -1251,6 +1273,7 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
             )
             entries[target_id]["app_data"] = response.get("payload") or {}
             self._set_failed_devices({}, {target_id})
+            self.failed_device_ids.update(retained)
             return
 
         failures: dict[str, Exception] = {}
@@ -1267,6 +1290,7 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         successful_ids = entries.keys() - failures.keys()
         self._set_failed_devices(failures, successful_ids)
+        self.failed_device_ids.update(retained)
         if failures and not successful_ids:
             raise next(reversed(failures.values()))
 

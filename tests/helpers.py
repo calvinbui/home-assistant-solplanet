@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -155,6 +156,7 @@ class FakeCoordinator:
     def __init__(self, data: dict[str, dict] | None = None) -> None:
         self.data = data or integration_data()
         self.runtime = self
+        self.known_entity_ids = defaultdict(set)
         self.last_update_success = True
         self.failed_device_ids: set[str] = set()
         self.listeners: list = []
