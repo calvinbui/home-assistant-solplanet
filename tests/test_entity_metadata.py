@@ -231,6 +231,8 @@ def test_categories_and_default_enablement_follow_entity_policy() -> None:
         "ip_address",
         "gateway",
         "netmask",
+        "import_current_limit",
+        "export_current_limit",
     }
     for key in disabled_diagnostics:
         assert by_key[key].entity_category is EntityCategory.DIAGNOSTIC

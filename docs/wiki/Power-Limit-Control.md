@@ -65,6 +65,8 @@ Use **Limit current** to set both maximum export current and maximum import curr
 
 The import value only limits the inverter's own grid draw. It cannot stop other household loads from exceeding the service or breaker rating.
 
+On firmware that reports these settings, the meter's **Import current limit** and **Export current limit** diagnostic sensors show the configured values in current-limit mode. They are disabled by default; enable them on the meter device page in Home Assistant if your system supports them. Existing entity enablement choices are retained.
+
 ## Use A Setpoint Offset
 
 An offset gives the inverter some headroom around the target. For example, a 5,000 W export target with a -200 W offset aims below the hard limit, which can help with brief overshoot when house load changes.

@@ -110,7 +110,7 @@ def test_meter_catalog_covers_v2_submeter_v1_and_limit_modes() -> None:
     """Meter descriptions distinguish V2 main meters, sub-meters and V1 data."""
     coordinator = FakeCoordinator()
     main = sensor.create_meter_entities_description(coordinator, "meter-1")
-    assert len(main) == 19
+    assert len(main) == 21
     limit = next(item for item in main if item.unique_id_suffix == "power_limit_control")
     mapper = limit.data_field_value_mapper
     assert mapper(None) is None
@@ -198,6 +198,41 @@ def test_meter_catalog_covers_v2_submeter_v1_and_limit_modes() -> None:
         item for item in indexed_descriptions if item.unique_id_suffix == "submeter_energy_imported_total"
     )
     assert sensor.SolplanetSensor(imported, "indexed", coordinator)._attr_native_value == pytest.approx(44.8)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_import", "expected_export"),
+    [
+        ({"ctrlType": 1, "maxInCurr": 62, "maxOutCurr": 63}, 62, 63),
+        ({"ctrlType": 1, "maxInCurr": 16, "maxOutCurr": 25}, 16, 25),
+        ({"ctrlType": "1", "maxInCurr": "12", "maxOutCurr": "20"}, 12, 20),
+        ({"ctrlType": 1, "maxInCurr": 0, "maxOutCurr": 0}, 0, 0),
+        ({"ctrlType": 0, "maxInCurr": 16, "maxOutCurr": 25}, None, None),
+        ({"ctrlType": 2, "maxInCurr": 16, "maxOutCurr": 25}, None, None),
+        ({"ctrlType": "bad", "maxInCurr": 16, "maxOutCurr": 25}, None, None),
+        ({"maxInCurr": 16, "maxOutCurr": 25}, None, None),
+        ({"ctrlType": 1, "maxInCurr": 16}, 16, None),
+        ({"ctrlType": 1, "maxOutCurr": 25}, None, 25),
+        ({"ctrlType": 1, "maxInCurr": "invalid"}, None, None),
+        ({}, None, None),
+    ],
+)
+def test_current_limit_sensor_values(settings, expected_import, expected_export) -> None:
+    """Current sensors use the correct fields and only expose current-limit mode."""
+    coordinator = FakeCoordinator()
+    coordinator.data[METER_IDENTIFIER]["meter-1"]["meter_req"] = settings
+    descriptions = {
+        item.unique_id_suffix: item
+        for item in sensor.create_meter_entities_description(coordinator, "meter-1")
+    }
+    for suffix, expected in (
+        ("import_current_limit", expected_import),
+        ("export_current_limit", expected_export),
+    ):
+        entity = sensor.SolplanetSensor(descriptions[suffix], "meter-1", coordinator)
+        assert entity._attr_native_value == expected
+        assert descriptions[suffix].native_unit_of_measurement == "A"
+        assert not descriptions[suffix].entity_registry_enabled_default
 
 
 def test_dongle_and_battery_catalog_mappers() -> None:
