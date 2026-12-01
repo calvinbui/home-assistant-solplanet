@@ -64,7 +64,9 @@ rules:
   icon-translations: done
   reconfiguration-flow: done
   repair-issues: done
-  stale-devices: done
+  stale-devices:
+    status: done
+    comment: The inventory can leave a device out of a reply while the hardware is still there, so devices are not removed automatically. A device the gateway no longer lists can be deleted from its device page.
 
   # Platinum
   async-dependency:

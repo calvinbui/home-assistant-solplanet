@@ -269,8 +269,8 @@ async def test_sensor_setup_imports_full_catalog_and_discovers_devices() -> None
     assert len(added) == after_discovery
 
 
-async def test_sensors_deleted_from_the_registry_are_added_again_on_discovery() -> None:
-    """A device removed from Home Assistant gets its sensors back when it is discovered again."""
+async def test_sensors_of_a_deleted_device_are_added_again_on_discovery() -> None:
+    """A device deleted from Home Assistant gets its sensors back when it is discovered again."""
     coordinator = FakeCoordinator()
     entry, discover, added = await _setup_sensor_platform(coordinator, inverter_listener=False)
     initial = len(added)
@@ -279,8 +279,9 @@ async def test_sensors_deleted_from_the_registry_are_added_again_on_discovery() 
     ]
     assert of_battery
 
-    for entity in of_battery:
-        await entity.async_removed_from_registry()
+    listed = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    coordinator.forget_device(BATTERY_IDENTIFIER, "bat-1")
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"] = listed
 
     discover(entry.entry_id, BATTERY_IDENTIFIER, {"bat-1"})
     assert sorted(entity.unique_id for entity in added[initial:]) == sorted(

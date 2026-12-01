@@ -5,7 +5,7 @@ from collections import abc
 from dataclasses import dataclass
 from typing import Any, cast, override
 
-from homeassistant.core import CALLBACK_TYPE, callback
+from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
@@ -101,29 +101,12 @@ class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator]):
             str(path_item) for path_item in description.data_field_path
         )
         self._isn = isn
-        self._on_registry_removal: CALLBACK_TYPE | None = None
 
         # Stable unique_id for the entity registry
         self._attr_unique_id = get_entity_unique_id(description, isn)
 
         # Set initial value (may be None if inverter is sleeping / data not ready yet)
         self._set_native_value()
-
-    @callback
-    def async_on_registry_removal(self, forget: CALLBACK_TYPE) -> None:
-        """Set what the platform runs when this entity is deleted from the entity registry."""
-        self._on_registry_removal = forget
-
-    @override
-    async def async_removed_from_registry(self) -> None:
-        """Let the platform add this entity again when its device comes back.
-
-        Removing a device deletes its entities from the registry. Each platform only adds an
-        entity it has not created before, so it must forget this one or the entity would stay
-        missing until the integration is reloaded.
-        """
-        if self._on_registry_removal is not None:
-            self._on_registry_removal()
 
     @callback
     @override

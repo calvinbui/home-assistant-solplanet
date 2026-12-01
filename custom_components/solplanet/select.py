@@ -3,7 +3,6 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, cast, override
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
@@ -198,7 +197,6 @@ async def async_setup_entry(
                     isn=device_id,
                     coordinator=coordinator,
                 )
-                select.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
                 new_selects.append(select)
         return new_selects

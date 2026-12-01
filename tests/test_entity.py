@@ -128,19 +128,6 @@ def test_availability_requires_success_present_device_and_no_endpoint_failure() 
     assert not entity.available
 
 
-async def test_registry_removal_runs_the_platform_callback_when_one_is_set() -> None:
-    """Deleting an entity from the registry lets its platform forget it."""
-    coordinator = _coordinator({"power": 1})
-    untracked = SolplanetEntity(_description(), "inv-1", coordinator)
-    await untracked.async_removed_from_registry()
-
-    forgotten: list[str] = []
-    tracked = SolplanetEntity(_description(), "inv-1", coordinator)
-    tracked.async_on_registry_removal(lambda: forgotten.append("inv-1"))
-    await tracked.async_removed_from_registry()
-    assert forgotten == ["inv-1"]
-
-
 def test_device_info_identifiers_match_device_registry_convention() -> None:
     """Inverter and child-device identifiers use their established formats."""
     inverter = SolplanetEntity(_description(), "inv-1", _coordinator({"power": 1}))

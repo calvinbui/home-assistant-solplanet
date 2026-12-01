@@ -50,6 +50,12 @@ An individual value may show `unknown` while its device is sleeping or that fiel
 
 After three consecutive full failures, the affected live-data poller waits at least 10 minutes between attempts instead of repeatedly loading an unresponsive dongle. It returns to 60 seconds as soon as an update succeeds. Transient all-zero battery responses are ignored so they do not replace the last valid readings. If every battery response is all-zero for three consecutive updates, the battery poller uses the same backoff.
 
+## A Device You Removed Is Still Shown
+
+The integration does not delete devices automatically, because the dongle can leave a device out of a reply while the hardware is still there. After you remove or replace an inverter, battery, meter, or dongle, open the old device under **Settings > Devices & services > Solplanet** and select **Delete** from its menu.
+
+Home Assistant refuses the deletion while the dongle still reports the device. Wait for the next hourly inventory check, or reload the integration, and try again.
+
 ## Energy Now View Is Empty
 
 The `/energy/now` view shows the live power flow between solar, battery, grid, and home. If it is empty while `/energy/electricity` shows data, the live flow cannot be drawn because no power source has a power entity configured.

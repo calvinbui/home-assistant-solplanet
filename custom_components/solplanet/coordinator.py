@@ -61,7 +61,6 @@ LIVE_UPDATE_INTERVAL = timedelta(seconds=60)
 METADATA_UPDATE_INTERVAL = timedelta(hours=1)
 FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
 MAX_FAILED_UPDATES = 3
-MAX_MISSED_INVENTORY_READS = 3
 
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
 type ScheduleSlots = dict[str, list[ScheduleSlot]]
@@ -105,12 +104,13 @@ class SolplanetRuntimeData:
 
     api: SolplanetApiAdapter
     data: SolplanetData = field(default_factory=_empty_data)
-    # Key by (platform, device type, serial) so removing a device from the registry
-    # also forgets its disabled entities, which never receive HA's entity removal callback.
+    # Unique IDs each platform has created, keyed by (platform, device type, serial), so a
+    # deleted device can be forgotten as a whole, including its disabled entities.
     known_entity_ids: defaultdict[tuple[str, str, str], set[str]] = field(
         default_factory=lambda: defaultdict(set), init=False
     )
-    missed_inventory_reads: dict[str, dict[str, int]] = field(default_factory=dict, init=False)
+    # Known devices that the latest inventory of their type left out. They keep their entry.
+    unlisted_device_ids: dict[str, set[str]] = field(default_factory=dict, init=False)
     coordinator_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     metadata_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
     inverter_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
@@ -140,6 +140,22 @@ class SolplanetRuntimeData:
 
         return coordinator or self.coordinator
 
+    def is_listed(self, device_type: str, device_id: str) -> bool:
+        """Return whether the latest inventory lists a device."""
+        return device_id in self.data[device_type] and device_id not in self.unlisted_device_ids.get(
+            device_type, ()
+        )
+
+    def forget_device(self, device_type: str, device_id: str) -> None:
+        """Drop a device that is being deleted from Home Assistant.
+
+        Its entities go with it, so the platforms must add them again if it is listed later.
+        """
+        self.data[device_type].pop(device_id, None)
+        self.unlisted_device_ids.get(device_type, set()).discard(device_id)
+        for key in [key for key in self.known_entity_ids if key[1:] == (device_type, device_id)]:
+            del self.known_entity_ids[key]
+
     def store_battery_info(self, sn: str, info: GetBatteryInfoResponse) -> None:
         """Store a verified battery configuration and notify its entities."""
         batteries = self.data.get(BATTERY_IDENTIFIER, {})
@@ -168,7 +184,7 @@ def validate_meter_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
     meter = runtime.data[METER_IDENTIFIER].get(sn)
     if (
         meter is None
-        or sn in runtime.missed_inventory_reads.get(METER_IDENTIFIER, {})
+        or not runtime.is_listed(METER_IDENTIFIER, sn)
         or meter.get("is_submeter")
         or ("app_info" in meter and "app_data" not in meter)
     ):
@@ -758,43 +774,34 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         }
 
     def _keep_devices_missing_from_inventory(self, device_type: str, previous: SolplanetData) -> None:
-        """Keep a known device until several inventory reads in a row leave it out.
+        """Keep a known device that a fresh inventory leaves out.
 
         The dongle can answer the inventory request with a reply that omits a device, or that
-        does not mark a hybrid inverter as a storage model. Trusting one such reply removes the
-        device and its entities from Home Assistant. The device therefore keeps its last entry
-        until it has been missing from MAX_MISSED_INVENTORY_READS successful reads in a row.
-        Inverters and batteries can still be polled by serial. Meter endpoints lack a serial
-        selector, so only meters in the latest successful inventory receive live readings.
+        does not mark a hybrid inverter as a storage model. Such a reply is no proof that the
+        hardware is gone, so the device keeps its entry and its entities until it is deleted
+        in Home Assistant. Inverters and batteries can still be polled by serial. Meter endpoints
+        lack a serial selector, so only meters in the latest inventory receive live readings.
         """
         current = self.runtime.data[device_type]
         if current is previous[device_type]:
-            # No fresh inventory for this endpoint; preserve its last decision.
+            # No fresh inventory for this endpoint; its devices stay as they are.
             return
-        missed = self.runtime.missed_inventory_reads.get(device_type, {})
-        still_missed: dict[str, int] = {}
+        was_unlisted = self.runtime.unlisted_device_ids.get(device_type, set())
+        for device_id in was_unlisted & current.keys():
+            _LOGGER.info("Solplanet %s %s is listed in the inventory again", device_type, device_id)
+        unlisted: set[str] = set()
         for device_id, entry in previous[device_type].items():
             if device_id in current:
                 continue
-            count = missed.get(device_id, 0) + 1
-            if count >= MAX_MISSED_INVENTORY_READS:
+            if device_id not in was_unlisted:
                 _LOGGER.info(
-                    "Solplanet %s %s was missing from %s inventory reads in a row and is removed",
+                    "Solplanet %s %s is missing from the inventory; keeping it until it is deleted",
                     device_type,
                     device_id,
-                    count,
                 )
-                continue
-            _LOGGER.debug(
-                "Solplanet %s %s is missing from the inventory (%s of %s); keeping it",
-                device_type,
-                device_id,
-                count,
-                MAX_MISSED_INVENTORY_READS,
-            )
-            still_missed[device_id] = count
+            unlisted.add(device_id)
             current[device_id] = entry
-        self.runtime.missed_inventory_reads[device_type] = still_missed
+        self.runtime.unlisted_device_ids[device_type] = unlisted
 
     async def _async_update_dongle_metadata(self) -> None:
         """Refresh dongle identity and network information."""
@@ -1275,7 +1282,7 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
         """Refresh app-protocol or legacy meter telemetry."""
         # Both protocols address the current meter(s), not a retained serial.
         # Never route a fresh reading to a device omitted by the last inventory.
-        retained = self.runtime.missed_inventory_reads.get(METER_IDENTIFIER, {})
+        retained = self.runtime.unlisted_device_ids.get(METER_IDENTIFIER, set())
         entries = {
             sn: entry for sn, entry in self.runtime.data[METER_IDENTIFIER].items() if sn not in retained
         }

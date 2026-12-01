@@ -505,7 +505,7 @@ async def test_retained_meter_cannot_write_to_its_replacement() -> None:
     _, registry, coordinator = await _setup_services()
     handler = registry.handlers["set_meter_limit_power"]
     coordinator.data["meter"]["missing"] = {"app_info": {}, "app_data": {}}
-    coordinator.missed_inventory_reads["meter"] = {"missing": 1}
+    coordinator.unlisted_device_ids["meter"] = {"missing"}
 
     with pytest.raises(ServiceValidationError) as exc_info:
         await handler(_power_call(device_id=["meter-device", "stale-meter"]))

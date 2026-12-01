@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections import abc
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, override
 
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity, ButtonEntityDescription
@@ -91,10 +90,10 @@ async def async_setup_entry(
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:
                     continue
-                button = SolplanetButton(description=description, isn=device_id, coordinator=coordinator)
-                button.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
-                buttons.append(button)
+                buttons.append(
+                    SolplanetButton(description=description, isn=device_id, coordinator=coordinator)
+                )
         return buttons
 
     @callback

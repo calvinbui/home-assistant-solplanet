@@ -8,7 +8,7 @@ import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.device_registry as dr
 import homeassistant.helpers.issue_registry as ir
 from homeassistant.const import CONF_HOST, CONF_MAC, Platform
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import UNDEFINED, ConfigType, UndefinedType
@@ -64,67 +64,13 @@ def _network_mac_connections(*mac_addresses: str | None) -> set[tuple[str, str]]
     }
 
 
-def _current_device_identifiers(
-    entry: SolplanetConfigEntry,
-) -> dict[str, set[tuple[str, str]]]:
-    """Return registry identifiers represented by the current inventory."""
-    data = entry.runtime_data.data
-    return {
-        DONGLE_IDENTIFIER: {
-            (DOMAIN, f"{DONGLE_IDENTIFIER}_{dongle_id}") for dongle_id in data[DONGLE_IDENTIFIER]
-        },
-        INVERTER_IDENTIFIER: {(DOMAIN, inverter_id) for inverter_id in data[INVERTER_IDENTIFIER]},
-        BATTERY_IDENTIFIER: {
-            (DOMAIN, f"{BATTERY_IDENTIFIER}_{battery_id}") for battery_id in data[BATTERY_IDENTIFIER]
-        },
-        METER_IDENTIFIER: {(DOMAIN, f"{METER_IDENTIFIER}_{meter_id}") for meter_id in data[METER_IDENTIFIER]},
-    }
-
-
-def _device_type_from_identifier(identifier: tuple[str, str]) -> str:
-    """Return the Solplanet device type encoded in a registry identifier."""
+def _device_from_identifier(identifier: tuple[str, str]) -> tuple[str, str]:
+    """Return the Solplanet device type and ID encoded in a registry identifier."""
     value = identifier[1]
-    if value.startswith(f"{DONGLE_IDENTIFIER}_"):
-        return DONGLE_IDENTIFIER
-    if value.startswith(f"{BATTERY_IDENTIFIER}_"):
-        return BATTERY_IDENTIFIER
-    if value.startswith(f"{METER_IDENTIFIER}_"):
-        return METER_IDENTIFIER
-    return INVERTER_IDENTIFIER
-
-
-@callback
-def _remove_stale_devices(
-    device_registry: dr.DeviceRegistry,
-    entry: SolplanetConfigEntry,
-    current_identifiers: dict[str, set[tuple[str, str]]],
-) -> None:
-    """Detach devices absent from an authoritative inventory snapshot."""
-    data = entry.runtime_data.data
-    authoritative_device_types = {INVERTER_IDENTIFIER, BATTERY_IDENTIFIER}
-
-    # Dongle and meter endpoint failures preserve their previous cache. An
-    # empty cache is therefore not sufficient proof that the device vanished.
-    if data[DONGLE_IDENTIFIER]:
-        authoritative_device_types.add(DONGLE_IDENTIFIER)
-    if data[METER_IDENTIFIER]:
-        authoritative_device_types.add(METER_IDENTIFIER)
-
-    all_current_identifiers = set().union(*current_identifiers.values())
-    for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
-        solplanet_identifiers = {identifier for identifier in device.identifiers if identifier[0] == DOMAIN}
-        if not solplanet_identifiers:
-            continue
-        if any(
-            _device_type_from_identifier(identifier) not in authoritative_device_types
-            for identifier in solplanet_identifiers
-        ):
-            continue
-        if not solplanet_identifiers.isdisjoint(all_current_identifiers):
-            continue
-
-        _LOGGER.debug("Removing stale Solplanet device %s", device.id)
-        device_registry.async_remove_device(device.id)
+    for device_type in (DONGLE_IDENTIFIER, BATTERY_IDENTIFIER, METER_IDENTIFIER):
+        if value.startswith(f"{device_type}_"):
+            return device_type, value.removeprefix(f"{device_type}_")
+    return INVERTER_IDENTIFIER, value
 
 
 @callback
@@ -134,7 +80,6 @@ def _register_devices(
 ) -> None:
     """Create or update device-registry entries from the metadata cache."""
     data = entry.runtime_data.data
-    current_identifiers = _current_device_identifiers(entry)
     configured_mac = getattr(entry, "data", {}).get(CONF_MAC)
     first_dongle_id = next(iter(data[DONGLE_IDENTIFIER]), None)
     first_inverter_id = next(iter(data[INVERTER_IDENTIFIER]), None)
@@ -155,7 +100,7 @@ def _register_devices(
         # that device. Keep the inverter's registry ID and release the dongle identity.
         for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
             if any(
-                identifier[0] == DOMAIN and _device_type_from_identifier(identifier) == INVERTER_IDENTIFIER
+                identifier[0] == DOMAIN and _device_from_identifier(identifier)[0] == INVERTER_IDENTIFIER
                 for identifier in device.identifiers
             ) and (device.connections & connections or device.identifiers & identifiers):
                 device_registry.async_update_device(
@@ -275,18 +220,31 @@ def _register_devices(
                 via_device_id=dongle_device_id,
             )
 
-    _remove_stale_devices(device_registry, entry, current_identifiers)
-
 
 async def async_remove_config_entry_device(
     hass: HomeAssistant,
     entry: SolplanetConfigEntry,
     device: dr.DeviceEntry,
 ) -> bool:
-    """Allow manual removal only when a device is absent from the inventory."""
-    current_identifiers = set().union(*_current_device_identifiers(entry).values())
-    solplanet_identifiers = {identifier for identifier in device.identifiers if identifier[0] == DOMAIN}
-    return bool(solplanet_identifiers) and solplanet_identifiers.isdisjoint(current_identifiers)
+    """Allow deleting a device the gateway no longer lists, and forget it.
+
+    Devices are never removed automatically: a reply that leaves a device out is no proof
+    that the hardware is gone. Deleting one here also drops it from the cache, so it is
+    added again, with its entities, if the gateway lists it later.
+    """
+    runtime = entry.runtime_data
+    devices = [
+        _device_from_identifier(identifier) for identifier in device.identifiers if identifier[0] == DOMAIN
+    ]
+    if not devices:
+        return False
+    # Wait for a refresh in progress, so its result decides and it cannot restore the device.
+    async with runtime.coordinator_lock:
+        if any(runtime.is_listed(device_type, device_id) for device_type, device_id in devices):
+            return False
+        for device_type, device_id in devices:
+            runtime.forget_device(device_type, device_id)
+    return True
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -364,31 +322,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
             return
         _register_devices(device_registry, entry)
 
-    @callback
-    def _async_forget_removed_device(event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
-        """Let the platforms add a removed device's entities again if it comes back.
-
-        This follows the device registry, not the inventory: a device can leave the inventory
-        while its entities still exist, and adding those a second time is an error.
-        """
-        data = event.data
-        if data["action"] != "remove" or data["device"]["config_entry_id"] != entry.entry_id:
-            return
-        removed: set[tuple[str, str]] = set()
-        for domain, value in data["device"]["identifiers"]:
-            if domain != DOMAIN:
-                continue
-            device_type = _device_type_from_identifier((domain, value))
-            prefix = "" if device_type == INVERTER_IDENTIFIER else f"{device_type}_"
-            removed.add((device_type, value.removeprefix(prefix)))
-        for key in [key for key in runtime.known_entity_ids if key[1:] in removed]:
-            del runtime.known_entity_ids[key]
-
     _async_register_devices()
     entry.async_on_unload(coordinator.async_add_listener(_async_register_devices))
-    entry.async_on_unload(
-        hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _async_forget_removed_device)
-    )
 
     # Do not block setup if the inverter is sleeping or temporarily unreachable.
     # Entities are added regardless and will show `unknown` state until data is available.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, override
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
@@ -134,10 +133,10 @@ async def async_setup_entry(
                     coordinator, "switch", description, device_id
                 ):
                     continue
-                switch = SolplanetSwitch(description=description, isn=device_id, coordinator=coordinator)
-                switch.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
-                switches.append(switch)
+                switches.append(
+                    SolplanetSwitch(description=description, isn=device_id, coordinator=coordinator)
+                )
         return switches
 
     @callback

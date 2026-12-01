@@ -261,10 +261,10 @@ async def test_switch_catalog_state_actions_setup_and_discovery() -> None:
         (switch, BATTERY_IDENTIFIER, "bat-1"),
     ],
 )
-async def test_entities_deleted_from_the_registry_are_added_again_on_discovery(
+async def test_entities_of_a_deleted_device_are_added_again_on_discovery(
     module, device_type: str, device_id: str
 ) -> None:
-    """A device removed from Home Assistant gets its entities back when it is discovered again."""
+    """A device deleted from Home Assistant gets its entities back when it is discovered again."""
     coordinator = FakeCoordinator()
     entry, discover, added = await _setup_platform(module, coordinator)
     initial = len(added)
@@ -275,9 +275,11 @@ async def test_entities_deleted_from_the_registry_are_added_again_on_discovery(
     ]
     assert of_device
 
-    # Removing the device deletes its entities from the registry.
-    for entity in of_device:
-        await entity.async_removed_from_registry()
+    # Deleting the device forgets it; a later inventory lists it again.
+    listed = coordinator.data[device_type][device_id]
+    coordinator.forget_device(device_type, device_id)
+    assert device_id not in coordinator.data[device_type]
+    coordinator.data[device_type][device_id] = listed
 
     discover(entry.entry_id, device_type, {device_id})
     assert sorted(entity.unique_id for entity in added[initial:]) == sorted(

@@ -509,7 +509,7 @@ async def test_queued_meter_write_rechecks_target(method: str, retained: bool) -
         assert not write.done()
         meters["replacement"] = {}
         if retained:
-            runtime.missed_inventory_reads[METER_IDENTIFIER] = {"old": 1}
+            runtime.unlisted_device_ids[METER_IDENTIFIER] = {"old"}
         else:
             del meters["old"]
 
@@ -1080,8 +1080,8 @@ def _inventory_reader(api: SimpleNamespace, coordinator: SolplanetMetadataUpdate
 
 
 @pytest.mark.asyncio
-async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in_a_row(caplog) -> None:
-    """One reply that does not flag the hybrid inverter as storage must not drop the battery."""
+async def test_metadata_keeps_a_battery_the_inventory_stops_listing(caplog) -> None:
+    """A reply that does not flag the hybrid inverter as storage must not drop the battery."""
     caplog.set_level(logging.INFO)
     api = _api()
     runtime = SolplanetRuntimeData(api)
@@ -1093,33 +1093,43 @@ async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in
     await read(hybrid)
     assert coordinator._new_device_ids == {INVERTER_IDENTIFIER: {"inv"}, BATTERY_IDENTIFIER: {"inv"}}
     battery = runtime.data[BATTERY_IDENTIFIER]["inv"]
+    assert runtime.is_listed(BATTERY_IDENTIFIER, "inv")
     runtime.known_entity_ids["sensor", BATTERY_IDENTIFIER, "inv"].add("unique-id")
+    runtime.known_entity_ids["sensor", INVERTER_IDENTIFIER, "inv"].add("unique-id")
 
-    for _ in range(2):
+    # However many replies leave it out, the battery keeps its entry and is not a new device.
+    for _ in range(4):
         await read(not_flagged_as_storage)
         assert runtime.data[BATTERY_IDENTIFIER]["inv"] is battery
+        assert runtime.unlisted_device_ids[BATTERY_IDENTIFIER] == {"inv"}
+        assert not runtime.is_listed(BATTERY_IDENTIFIER, "inv")
+        assert runtime.is_listed(INVERTER_IDENTIFIER, "inv")
         assert coordinator._new_device_ids == {}
+    assert caplog.text.count("Solplanet battery inv is missing from the inventory") == 1
 
-    # A good read starts the count again, so two more misses still keep the battery.
     await read(hybrid)
-    await read(not_flagged_as_storage)
-    await read(not_flagged_as_storage)
-    assert "inv" in runtime.data[BATTERY_IDENTIFIER]
-    assert "was missing" not in caplog.text
+    assert runtime.is_listed(BATTERY_IDENTIFIER, "inv")
+    assert coordinator._new_device_ids == {}
+    assert caplog.text.count("Solplanet battery inv is listed in the inventory again") == 1
 
+    # Deleting it in Home Assistant is what drops it, together with the entities to add again.
     await read(not_flagged_as_storage)
+    runtime.forget_device(BATTERY_IDENTIFIER, "inv")
     assert runtime.data[BATTERY_IDENTIFIER] == {}
-    assert "Solplanet battery inv was missing from 3 inventory reads in a row" in caplog.text
-    assert runtime.data[INVERTER_IDENTIFIER].keys() == {"inv"}
-    # Leaving the inventory does not forget its entities; removing its registry device does.
-    assert runtime.known_entity_ids["sensor", BATTERY_IDENTIFIER, "inv"] == {"unique-id"}
+    assert runtime.unlisted_device_ids[BATTERY_IDENTIFIER] == set()
+    assert set(runtime.known_entity_ids) == {("sensor", INVERTER_IDENTIFIER, "inv")}
+    assert not runtime.is_listed(BATTERY_IDENTIFIER, "inv")
 
-    # Once removed it stays removed, and is announced as a new device when it returns.
+    # It stays deleted while it is left out, and is announced as new when it is listed again.
     await read(not_flagged_as_storage)
     assert runtime.data[BATTERY_IDENTIFIER] == {}
     assert coordinator._new_device_ids == {}
     await read(hybrid)
     assert coordinator._new_device_ids == {BATTERY_IDENTIFIER: {"inv"}}
+    assert caplog.text.count("is listed in the inventory again") == 1
+
+    # A device that was never kept can be forgotten too.
+    runtime.forget_device(METER_IDENTIFIER, "unknown")
 
 
 @pytest.mark.asyncio
@@ -1176,10 +1186,7 @@ async def test_metadata_keeps_an_inverter_missing_from_one_inventory_read() -> N
     assert coordinator._new_device_ids == {}
 
     await read(first, second)
-    assert runtime.missed_inventory_reads == {
-        INVERTER_IDENTIFIER: {},
-        BATTERY_IDENTIFIER: {},
-    }
+    assert runtime.unlisted_device_ids == {INVERTER_IDENTIFIER: set(), BATTERY_IDENTIFIER: set()}
 
 
 @pytest.mark.asyncio
@@ -1648,7 +1655,7 @@ async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
     assert runtime.data[METER_IDENTIFIER] is meters
     assert set(meters["app"]) == {"app_info", "app_data", "meter_req"}
     assert metadata._new_device_ids == {}
-    assert not runtime.missed_inventory_reads.get(METER_IDENTIFIER)
+    assert not runtime.unlisted_device_ids.get(METER_IDENTIFIER)
 
     # The meter is still read through the app protocol.
     api.client.post.side_effect = [{"status": 200, "payload": {"power": 300}}]
@@ -1673,7 +1680,7 @@ async def test_live_meter_polling_skips_an_app_meter_kept_from_an_earlier_invent
     await read(inverter)
     await read(inverter)
     assert set(runtime.data[METER_IDENTIFIER]) == {"new", "sub", "old"}
-    assert runtime.missed_inventory_reads[METER_IDENTIFIER] == {"old": 1}
+    assert runtime.unlisted_device_ids[METER_IDENTIFIER] == {"old"}
 
     api.client.post.side_effect = [{"status": 200, "payload": {"power": 300}}]
     await live._async_update_runtime_data()
