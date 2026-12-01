@@ -861,6 +861,9 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         schedule: dict[str, Any] | None = None
         try:
             schedule = await self.api.get_schedule()
+            if not _is_complete_raw_schedule(schedule.get("raw")):
+                _LOGGER.debug("Ignoring incomplete battery schedule from metadata refresh")
+                schedule = None
         except Exception as err:
             _LOGGER.debug("Failed fetching battery schedule: %s", err, exc_info=True)
 

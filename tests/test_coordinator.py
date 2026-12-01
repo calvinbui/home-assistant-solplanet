@@ -715,6 +715,33 @@ async def test_schedule_write_without_a_usable_read_back_requests_a_metadata_ref
 
 
 @pytest.mark.asyncio
+async def test_partial_schedule_read_back_and_fallback_preserve_last_complete_schedule() -> None:
+    hass, api, runtime, coordinator = _base_coordinator()
+    metadata = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    storage = GetInverterInfoItemResponse(isn="bat", mty=11)
+    api.get_battery_info.return_value = GetBatteryInfoResponse(type=1, mod_r=2)
+    raw = {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900}
+    raw["Mon"] = [ScheduleSlot(8, 0, 1, "charge").to_raw(), 0, 0, 0, 0, 0]
+    api.client.get.side_effect = [raw, {"Pin": 2500}, {"Pin": 2500}, {**raw, "Pin": 2500}]
+    api.get_schedule = SolplanetApiV2(api.client).get_schedule
+    await metadata._async_update_battery_metadata([storage])
+    cached = runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"]
+    assert cached["raw"] == raw
+
+    async def fallback():
+        await metadata._async_update_battery_metadata([storage])
+
+    runtime.coordinator.async_request_refresh.side_effect = fallback
+    await coordinator.set_battery_schedule_pin("bat", 2500)
+    await hass.async_block_till_done()
+    runtime.coordinator.async_request_refresh.assert_awaited_once()
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is cached
+
+    await metadata._async_update_battery_metadata([storage])
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"]["raw"] == {**raw, "Pin": 2500}
+
+
+@pytest.mark.asyncio
 async def test_battery_schedule_writes() -> None:
     """Schedule changes start from a fresh read and preserve the current power values."""
     _, api, runtime, coordinator = _base_coordinator()
