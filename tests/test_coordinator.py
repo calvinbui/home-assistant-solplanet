@@ -1040,6 +1040,89 @@ async def test_metadata_inventory_orchestration_and_empty_inventory() -> None:
     dongle.assert_not_awaited()
 
 
+def _inventory_reader(api: SimpleNamespace, coordinator: SolplanetMetadataUpdateCoordinator):
+    """Return a helper that feeds one inventory reply through a metadata refresh."""
+    api.client.post.side_effect = RuntimeError("no app protocol")
+    api.get_meter_info.side_effect = RuntimeError("no meter")
+    api.get_battery_info.return_value = GetBatteryInfoResponse(type=1, mod_r=2)
+
+    async def read(*inverters: GetInverterInfoItemResponse) -> None:
+        api.get_inverter_info.return_value = SimpleNamespace(inv=list(inverters))
+        await coordinator._async_update_runtime_data()
+
+    return read
+
+
+@pytest.mark.asyncio
+async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in_a_row(caplog) -> None:
+    """One reply that does not flag the hybrid inverter as storage must not drop the battery."""
+    caplog.set_level(logging.INFO)
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    coordinator = SolplanetMetadataUpdateCoordinator(HomeAssistant("/tmp"), runtime, _entry())
+    read = _inventory_reader(api, coordinator)
+    hybrid = GetInverterInfoItemResponse(isn="inv", mty=11)
+    not_flagged_as_storage = GetInverterInfoItemResponse(isn="inv")
+
+    await read(hybrid)
+    assert coordinator._new_device_ids == {INVERTER_IDENTIFIER: {"inv"}, BATTERY_IDENTIFIER: {"inv"}}
+    battery = runtime.data[BATTERY_IDENTIFIER]["inv"]
+
+    for _ in range(2):
+        await read(not_flagged_as_storage)
+        assert runtime.data[BATTERY_IDENTIFIER]["inv"] is battery
+        assert coordinator._new_device_ids == {}
+
+    # A good read starts the count again, so two more misses still keep the battery.
+    await read(hybrid)
+    await read(not_flagged_as_storage)
+    await read(not_flagged_as_storage)
+    assert "inv" in runtime.data[BATTERY_IDENTIFIER]
+    assert "was missing" not in caplog.text
+
+    await read(not_flagged_as_storage)
+    assert runtime.data[BATTERY_IDENTIFIER] == {}
+    assert "Solplanet battery inv was missing from 3 inventory reads in a row" in caplog.text
+    assert runtime.data[INVERTER_IDENTIFIER].keys() == {"inv"}
+
+    # Once removed it stays removed, and is announced as a new device when it returns.
+    await read(not_flagged_as_storage)
+    assert runtime.data[BATTERY_IDENTIFIER] == {}
+    assert coordinator._new_device_ids == {}
+    await read(hybrid)
+    assert coordinator._new_device_ids == {BATTERY_IDENTIFIER: {"inv"}}
+
+
+@pytest.mark.asyncio
+async def test_metadata_keeps_an_inverter_missing_from_one_inventory_read() -> None:
+    """An inverter left out of a reply keeps its entry, and so does its battery, after the new ones."""
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    coordinator = SolplanetMetadataUpdateCoordinator(HomeAssistant("/tmp"), runtime, _entry())
+    read = _inventory_reader(api, coordinator)
+    first = GetInverterInfoItemResponse(isn="inv-1", mty=11)
+    second = GetInverterInfoItemResponse(isn="inv-2", mty=11)
+
+    await read(first, second)
+    inverter = runtime.data[INVERTER_IDENTIFIER]["inv-1"]
+    battery = runtime.data[BATTERY_IDENTIFIER]["inv-1"]
+
+    # A reply without a serial for the first inverter lists only the second one.
+    await read(GetInverterInfoItemResponse(mty=11), second)
+    assert list(runtime.data[INVERTER_IDENTIFIER]) == ["inv-2", "inv-1"]
+    assert list(runtime.data[BATTERY_IDENTIFIER]) == ["inv-2", "inv-1"]
+    assert runtime.data[INVERTER_IDENTIFIER]["inv-1"] is inverter
+    assert runtime.data[BATTERY_IDENTIFIER]["inv-1"] is battery
+    assert coordinator._new_device_ids == {}
+
+    await read(first, second)
+    assert coordinator._missed_inventory_reads == {
+        INVERTER_IDENTIFIER: {},
+        BATTERY_IDENTIFIER: {},
+        METER_IDENTIFIER: {},
+    }
+
+
 @pytest.mark.asyncio
 async def test_dongle_metadata_success_and_fallbacks() -> None:
     """Dongle metadata preserves diagnostics when network reads fail."""

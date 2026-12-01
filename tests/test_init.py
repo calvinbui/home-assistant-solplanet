@@ -11,10 +11,18 @@ import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.typing import UNDEFINED
 from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.solplanet as integration
+from custom_components.solplanet.client import (
+    GetBatteryDataResponse,
+    GetBatteryInfoResponse,
+    GetInverterDataResponse,
+    GetInverterInfoItemResponse,
+    GetInverterInfoResponse,
+)
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
@@ -351,6 +359,86 @@ def test_register_devices_preserves_uncertain_dongle_and_meter_entries() -> None
         (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff")
     }
     registry.async_remove_device.assert_called_once_with("stale-battery")
+
+
+def _hybrid_system_api() -> SimpleNamespace:
+    """Return an API double for one hybrid inverter with a battery behind a dongle."""
+
+    async def get(endpoint: str) -> dict:
+        return {"psn": "DG-1", "ethmac": "AABBCCDDEEFF"} if endpoint == "getdev.cgi" else {}
+
+    return SimpleNamespace(
+        version="v2",
+        client=SimpleNamespace(
+            get=AsyncMock(side_effect=get),
+            post=AsyncMock(side_effect=RuntimeError("no app protocol")),
+        ),
+        get_inverter_info=AsyncMock(),
+        get_inverter_data=AsyncMock(return_value=GetInverterDataResponse(pac=1000)),
+        get_battery_info=AsyncMock(
+            return_value=GetBatteryInfoResponse(type=1, mod_r=2, discharge_max=10, charge_max=90)
+        ),
+        get_battery_data=AsyncMock(return_value=GetBatteryDataResponse(soc=55, pb=500)),
+        get_meter_info=AsyncMock(side_effect=RuntimeError("no meter")),
+        get_schedule=AsyncMock(return_value={"Pin": 1000, "Pout": 900, "raw": {}, "slots": {}}),
+        modbus_read_holding_registers=AsyncMock(side_effect=RuntimeError("no modbus")),
+        set_schedule_pin=AsyncMock(),
+    )
+
+
+async def test_battery_survives_bad_inventory_reads_and_returns_after_removal(
+    hass, enable_custom_integrations, caplog
+) -> None:
+    """Issue #42: a reply that drops the battery must not cost its entities until a reload."""
+    api = _hybrid_system_api()
+
+    def inventory(mty: int | None) -> GetInverterInfoResponse:
+        return GetInverterInfoResponse(inv=[GetInverterInfoItemResponse(isn="INV-1", mty=mty, model="SH")])
+
+    def battery_entity_ids() -> set[str]:
+        device = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, "battery_INV-1"), entry.entry_id)
+        if device is None:
+            return set()
+        return {item.entity_id for item in er.async_entries_for_device(er.async_get(hass), device.id)}
+
+    api.get_inverter_info.return_value = inventory(11)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)
+    entry.add_to_hass(hass)
+    with patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    metadata = entry.runtime_data.coordinator
+    schedule_power = "number.battery_schedule_input_power"
+    at_setup = battery_entity_ids()
+    assert {schedule_power, "select.battery_work_mode"} <= at_setup
+
+    # Two inventory replies that do not flag the inverter as storage change nothing.
+    api.get_inverter_info.return_value = inventory(None)
+    for _ in range(2):
+        await metadata.async_refresh()
+        await hass.async_block_till_done()
+        assert battery_entity_ids() == at_setup
+        assert hass.states.get(schedule_power).state == "1000"
+
+    # The third one in a row removes the battery, without an error from any entity.
+    await metadata.async_refresh()
+    await hass.async_block_till_done()
+    assert battery_entity_ids() == set()
+    assert hass.states.get(schedule_power) is None
+    assert "Unexpected error" not in caplog.text
+
+    # When the battery is listed again its entities come back without a reload.
+    api.get_inverter_info.return_value = inventory(11)
+    await metadata.async_refresh()
+    await hass.async_block_till_done()
+    assert battery_entity_ids() == at_setup
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": schedule_power, "value": 500}, blocking=True
+    )
+    api.set_schedule_pin.assert_awaited_once_with(500)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 @pytest.mark.asyncio

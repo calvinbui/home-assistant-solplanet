@@ -60,6 +60,7 @@ LIVE_UPDATE_INTERVAL = timedelta(seconds=60)
 METADATA_UPDATE_INTERVAL = timedelta(hours=1)
 FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
 MAX_FAILED_UPDATES = 3
+MAX_MISSED_INVENTORY_READS = 3
 
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
 type ScheduleSlots = dict[str, list[ScheduleSlot]]
@@ -673,6 +674,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     ) -> None:
         """Initialize the hourly metadata coordinator."""
         self._new_device_ids: dict[str, set[str]] = {}
+        self._missed_inventory_reads: dict[str, dict[str, int]] = {}
         super().__init__(
             hass,
             runtime,
@@ -710,7 +712,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     @override
     async def _async_update_runtime_data(self) -> None:
         """Refresh inventory and configuration data."""
-        previous_ids = {device_type: set(devices) for device_type, devices in self.runtime.data.items()}
+        previous = {device_type: dict(devices) for device_type, devices in self.runtime.data.items()}
         inverter_info = await self.api.get_inverter_info()
         if not inverter_info.inv:
             raise RuntimeError("No inverters returned by the inventory endpoint")
@@ -721,11 +723,48 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         await self._async_update_inverter_metadata(inverter_info.inv)
         await self._async_update_battery_metadata(inverter_info.inv)
         await self._async_update_meter_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(previous)
         self._new_device_ids = {
-            device_type: set(devices) - previous_ids[device_type]
+            device_type: devices.keys() - previous[device_type].keys()
             for device_type, devices in self.runtime.data.items()
-            if set(devices) - previous_ids[device_type]
+            if devices.keys() - previous[device_type].keys()
         }
+
+    def _keep_devices_missing_from_inventory(self, previous: SolplanetData) -> None:
+        """Keep a known device until several inventory reads in a row leave it out.
+
+        The dongle can answer the inventory request with a reply that omits a device, or that
+        does not mark a hybrid inverter as a storage model. Trusting one such reply removes the
+        device and its entities from Home Assistant. The device therefore keeps its last entry
+        until it has been missing from MAX_MISSED_INVENTORY_READS successful reads in a row.
+        Its live poller still reports it unavailable if it has really stopped answering.
+        """
+        for device_type in (INVERTER_IDENTIFIER, BATTERY_IDENTIFIER, METER_IDENTIFIER):
+            current = self.runtime.data[device_type]
+            missed = self._missed_inventory_reads.get(device_type, {})
+            still_missed: dict[str, int] = {}
+            for device_id, entry in previous[device_type].items():
+                if device_id in current:
+                    continue
+                count = missed.get(device_id, 0) + 1
+                if count >= MAX_MISSED_INVENTORY_READS:
+                    _LOGGER.info(
+                        "Solplanet %s %s was missing from %s inventory reads in a row and is removed",
+                        device_type,
+                        device_id,
+                        count,
+                    )
+                    continue
+                _LOGGER.debug(
+                    "Solplanet %s %s is missing from the inventory (%s of %s); keeping it",
+                    device_type,
+                    device_id,
+                    count,
+                    MAX_MISSED_INVENTORY_READS,
+                )
+                still_missed[device_id] = count
+                current[device_id] = entry
+            self._missed_inventory_reads[device_type] = still_missed
 
     async def _async_update_dongle_metadata(self) -> None:
         """Refresh dongle identity and network information."""

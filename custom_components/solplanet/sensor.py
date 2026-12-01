@@ -3,6 +3,7 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -1361,6 +1362,7 @@ async def async_setup_entry(
                     isn=device_id,
                     coordinator=coordinator,
                 )
+                sensor.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
                 new_sensors.append(sensor)
         return new_sensors

@@ -3,6 +3,7 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, override
 
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription
@@ -177,6 +178,7 @@ async def async_setup_entry(
                     isn=device_id,
                     coordinator=coordinator,
                 )
+                number.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
                 new_numbers.append(number)
         return new_numbers

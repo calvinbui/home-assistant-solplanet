@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import abc
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, override
 
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity, ButtonEntityDescription
@@ -85,11 +86,13 @@ async def async_setup_entry(
     known_device_ids = set(coordinator.data[DONGLE_IDENTIFIER])
 
     def _create_buttons(device_ids: set[str]) -> list[SolplanetButton]:
-        return [
-            SolplanetButton(description=description, isn=device_id, coordinator=coordinator)
-            for device_id in device_ids
-            for description in create_dongle_entities_description(coordinator, device_id)
-        ]
+        buttons: list[SolplanetButton] = []
+        for device_id in device_ids:
+            for description in create_dongle_entities_description(coordinator, device_id):
+                button = SolplanetButton(description=description, isn=device_id, coordinator=coordinator)
+                button.async_on_registry_removal(partial(known_device_ids.discard, device_id))
+                buttons.append(button)
+        return buttons
 
     @callback
     def _async_add_discovered_buttons(

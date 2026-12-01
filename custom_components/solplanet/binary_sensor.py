@@ -2,6 +2,7 @@
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import cast, override
 
 from homeassistant.components.binary_sensor import (
@@ -127,6 +128,11 @@ async def async_setup_entry(
 
     known_unique_ids: set[str] = set()
 
+    def _forget(device_type: str, device_id: str, unique_id: str) -> None:
+        """Forget an entity deleted from the registry so its device can be discovered again."""
+        known_unique_ids.discard(unique_id)
+        known_device_ids[device_type].discard(device_id)
+
     def _create_sensors(device_type: str, device_ids: set[str]) -> list[SolplanetBinarySensor]:
         factory = description_factories[device_type]
         sensors: list[SolplanetBinarySensor] = []
@@ -135,10 +141,12 @@ async def async_setup_entry(
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:
                     continue
-                known_unique_ids.add(unique_id)
-                sensors.append(
-                    SolplanetBinarySensor(description=description, isn=device_id, coordinator=coordinator)
+                sensor = SolplanetBinarySensor(
+                    description=description, isn=device_id, coordinator=coordinator
                 )
+                sensor.async_on_registry_removal(partial(_forget, device_type, device_id, unique_id))
+                known_unique_ids.add(unique_id)
+                sensors.append(sensor)
         return sensors
 
     sensors = [

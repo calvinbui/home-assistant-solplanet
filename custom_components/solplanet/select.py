@@ -3,6 +3,7 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast, override
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
@@ -129,6 +130,11 @@ def create_battery_entities_description(
             "hex": color.get("hex") if color is not None else None,
         }
 
+    def _get_work_mode_options() -> list[SolplanetSelectOption]:
+        # A battery that has left the inventory has no entry; its entity is unavailable by then.
+        work_modes = coordinator.data[BATTERY_IDENTIFIER].get(isn, {}).get("work_modes", {})
+        return [SolplanetSelectOption(label=x.name, value=x) for x in work_modes.get("all", [])]
+
     battery_info = coordinator.data[BATTERY_IDENTIFIER][isn].get("info")
     has_led = (
         (battery_info.muf, battery_info.mod) in BATTERY_MODELS_WITH_LED
@@ -145,10 +151,7 @@ def create_battery_entities_description(
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="work_modes",
             data_field_path=["selected", "name"],
-            get_options=lambda: [
-                SolplanetSelectOption(label=x.name, value=x)
-                for x in coordinator.data[BATTERY_IDENTIFIER][isn]["work_modes"]["all"]
-            ],
+            get_options=_get_work_mode_options,
             callback=lambda option: coordinator.set_battery_config(isn, mode=option.value),
         ),
     ]
@@ -196,6 +199,7 @@ async def async_setup_entry(
                     isn=device_id,
                     coordinator=coordinator,
                 )
+                select.async_on_registry_removal(partial(known_unique_ids.discard, unique_id))
                 known_unique_ids.add(unique_id)
                 new_selects.append(select)
         return new_selects

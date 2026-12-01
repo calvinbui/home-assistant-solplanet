@@ -251,6 +251,56 @@ async def test_switch_catalog_state_actions_setup_and_discovery() -> None:
     assert len(added) == 5
 
 
+@pytest.mark.parametrize(
+    ("module", "device_type", "device_id"),
+    [
+        (binary_sensor, BATTERY_IDENTIFIER, "bat-1"),
+        (button, DONGLE_IDENTIFIER, "dongle-1"),
+        (number, BATTERY_IDENTIFIER, "bat-1"),
+        (select, BATTERY_IDENTIFIER, "bat-1"),
+        (switch, BATTERY_IDENTIFIER, "bat-1"),
+    ],
+)
+async def test_entities_deleted_from_the_registry_are_added_again_on_discovery(
+    module, device_type: str, device_id: str
+) -> None:
+    """A device removed from Home Assistant gets its entities back when it is discovered again."""
+    coordinator = FakeCoordinator()
+    entry, discover, added = await _setup_platform(module, coordinator)
+    initial = len(added)
+    of_device = [
+        entity
+        for entity in added
+        if entity.entity_description.data_field_device_type == device_type and entity._isn == device_id
+    ]
+    assert of_device
+
+    # Removing the device deletes its entities from the registry.
+    for entity in of_device:
+        await entity.async_removed_from_registry()
+
+    discover(entry.entry_id, device_type, {device_id})
+    assert sorted(entity.unique_id for entity in added[initial:]) == sorted(
+        entity.unique_id for entity in of_device
+    )
+    discover(entry.entry_id, device_type, {device_id})
+    assert len(added) == initial + len(of_device)
+
+
+async def test_work_mode_select_has_no_options_once_its_battery_left_the_inventory() -> None:
+    """A coordinator update for a battery that is no longer in the inventory must not raise."""
+    coordinator = FakeCoordinator()
+    work_mode = select.create_battery_entities_description(coordinator, "bat-1")[0]
+    entity = select.SolplanetSelect(work_mode, "bat-1", coordinator)
+    assert entity.options == ["Self-consumption", "Backup"]
+
+    del coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    with patch.object(SolplanetEntity, "_handle_coordinator_update"):
+        entity._handle_coordinator_update()
+    assert entity.options == []
+    assert not entity.available
+
+
 def _without_more_settings(data: dict) -> dict:
     """Return integration data where the dongle never answered the battery settings read."""
     data[BATTERY_IDENTIFIER]["bat-1"]["more_settings"] = {}
