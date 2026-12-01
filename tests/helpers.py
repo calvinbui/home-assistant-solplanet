@@ -157,6 +157,7 @@ class FakeCoordinator:
         self.data = data or integration_data()
         self.runtime = self
         self.known_entity_ids = defaultdict(set)
+        self.missed_inventory_reads = {}
         self.last_update_success = True
         self.failed_device_ids: set[str] = set()
         self.listeners: list = []

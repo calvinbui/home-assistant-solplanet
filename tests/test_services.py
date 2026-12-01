@@ -501,6 +501,21 @@ async def test_meter_power_handler_builds_absolute_and_percent_payloads() -> Non
     )
 
 
+async def test_retained_meter_cannot_write_to_its_replacement() -> None:
+    _, registry, coordinator = await _setup_services()
+    handler = registry.handlers["set_meter_limit_power"]
+    coordinator.data["meter"]["missing"] = {"app_info": {}, "app_data": {}}
+    coordinator.missed_inventory_reads["meter"] = {"missing": 1}
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(device_id=["meter-device", "stale-meter"]))
+    _assert_translated_exception(exc_info.value, "invalid_action_target", {"target": "missing"})
+    coordinator.set_meter_power_limit.assert_not_awaited()
+
+    await handler(_power_call(device_id="meter-device"))
+    coordinator.set_meter_power_limit.assert_awaited_once()
+
+
 async def test_meter_power_rate_limit_and_target_failures() -> None:
     """Rated-power validation uses the inverter rating and reports unresolved meters."""
     _hass, registry, coordinator = await _setup_services()

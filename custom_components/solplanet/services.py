@@ -246,6 +246,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
                     translation_domain=DOMAIN, translation_key="meter_power_limit_unsupported_v1"
                 )
             meter = coordinator.data[METER_IDENTIFIER][isn]
+            # Meter commands address the gateway's current main meter, not a serial.
+            if isn in coordinator.runtime.missed_inventory_reads.get(METER_IDENTIFIER, {}):
+                raise _invalid_target(isn)
             if meter.get("is_submeter") or ("app_info" in meter and "app_data" not in meter):
                 raise _invalid_target(isn)
             if validator is not None:
