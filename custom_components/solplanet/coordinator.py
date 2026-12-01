@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from time import monotonic
-from typing import Any, TypeGuard, cast, override
+from typing import Any, cast, override
 
 from aiohttp import ClientResponseError
 from homeassistant.config_entries import ConfigEntry
@@ -64,27 +64,6 @@ MAX_FAILED_UPDATES = 3
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
 type ScheduleSlots = dict[str, list[ScheduleSlot]]
 type ScheduleModifier = Callable[[ScheduleSlots], ScheduleSlots]
-
-
-def _is_complete_raw_schedule(raw_schedule: object) -> TypeGuard[dict[str, Any]]:
-    """Return whether a raw inverter response contains every schedule field."""
-    if not isinstance(raw_schedule, dict):
-        return False
-
-    required_keys = {"Pin", "Pout", *BatterySchedule.DAYS}
-    return (
-        required_keys.issubset(raw_schedule)
-        and all(
-            isinstance(raw_schedule[day], list)
-            and len(raw_schedule[day]) == 6
-            and all(isinstance(code, int) and not isinstance(code, bool) for code in raw_schedule[day])
-            for day in BatterySchedule.DAYS
-        )
-        and all(
-            isinstance(raw_schedule[power], int) and not isinstance(raw_schedule[power], bool)
-            for power in ("Pin", "Pout")
-        )
-    )
 
 
 def _empty_data() -> SolplanetData:
@@ -523,7 +502,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             return None
         # The decoder fills missing days and powers with empty slots and zero.
         # Only publish those defaults if the dongle actually reported them.
-        if not _is_complete_raw_schedule(schedule.get("raw")):
+        if not BatterySchedule.is_complete(schedule.get("raw")):
             _LOGGER.debug("Battery schedule read-back is incomplete")
             return None
         if any(schedule.get(key) != value for key, value in written.items()):
@@ -551,7 +530,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             async with self.runtime.coordinator_lock:
                 current = await self.__api.get_schedule()
                 raw = current.get("raw")
-                if not _is_complete_raw_schedule(raw):
+                if not BatterySchedule.is_complete(raw):
                     raise ValueError("The inverter returned an empty or malformed schedule")
                 slots = modify({day: list(current["slots"][day]) for day in BatterySchedule.DAYS})
                 _LOGGER.debug("Setting schedule slots for %s: %s", sn, slots)
@@ -598,7 +577,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 current = await self.__api.get_schedule()
                 current_slots = current["slots"]
                 raw_schedule = current.get("raw")
-                if not _is_complete_raw_schedule(raw_schedule):
+                if not BatterySchedule.is_complete(raw_schedule):
                     raise ValueError("The inverter returned an empty or malformed schedule")
 
                 new_slots = {
@@ -861,7 +840,7 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         schedule: dict[str, Any] | None = None
         try:
             schedule = await self.api.get_schedule()
-            if not _is_complete_raw_schedule(schedule.get("raw")):
+            if not BatterySchedule.is_complete(schedule.get("raw")):
                 _LOGGER.debug("Ignoring incomplete battery schedule from metadata refresh")
                 schedule = None
         except Exception as err:
