@@ -8,7 +8,7 @@ import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.device_registry as dr
 import homeassistant.helpers.issue_registry as ir
 from homeassistant.const import CONF_HOST, CONF_MAC, Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import UNDEFINED, ConfigType, UndefinedType
@@ -364,8 +364,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolplanetConfigEntry) ->
             return
         _register_devices(device_registry, entry)
 
+    @callback
+    def _async_forget_removed_device(event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
+        """Let the platforms add a removed device's entities again if it comes back.
+
+        This follows the device registry, not the inventory: a device can leave the inventory
+        while its entities still exist, and adding those a second time is an error.
+        """
+        data = event.data
+        if data["action"] != "remove" or data["device"]["config_entry_id"] != entry.entry_id:
+            return
+        removed: set[tuple[str, str]] = set()
+        for domain, value in data["device"]["identifiers"]:
+            if domain != DOMAIN:
+                continue
+            device_type = _device_type_from_identifier((domain, value))
+            prefix = "" if device_type == INVERTER_IDENTIFIER else f"{device_type}_"
+            removed.add((device_type, value.removeprefix(prefix)))
+        for key in [key for key in runtime.known_entity_ids if key[1:] in removed]:
+            del runtime.known_entity_ids[key]
+
     _async_register_devices()
     entry.async_on_unload(coordinator.async_add_listener(_async_register_devices))
+    entry.async_on_unload(
+        hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _async_forget_removed_device)
+    )
 
     # Do not block setup if the inverter is sleeping or temporarily unreachable.
     # Entities are added regardless and will show `unknown` state until data is available.

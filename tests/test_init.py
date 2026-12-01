@@ -17,6 +17,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.solplanet as integration
 from custom_components.solplanet.client import (
+    BatterySchedule,
     GetBatteryDataResponse,
     GetBatteryInfoResponse,
     GetInverterDataResponse,
@@ -57,6 +58,7 @@ def _hass() -> SimpleNamespace:
             async_unload_platforms=AsyncMock(),
             async_update_entry=Mock(),
         ),
+        bus=SimpleNamespace(async_listen=Mock(return_value="remove-bus-listener")),
     )
 
 
@@ -380,7 +382,14 @@ def _hybrid_system_api() -> SimpleNamespace:
         ),
         get_battery_data=AsyncMock(return_value=GetBatteryDataResponse(soc=55, pb=500)),
         get_meter_info=AsyncMock(side_effect=RuntimeError("no meter")),
-        get_schedule=AsyncMock(return_value={"Pin": 1000, "Pout": 900, "raw": {}, "slots": {}}),
+        get_schedule=AsyncMock(
+            return_value={
+                "Pin": 1000,
+                "Pout": 900,
+                "raw": {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900},
+                "slots": {},
+            }
+        ),
         modbus_read_holding_registers=AsyncMock(side_effect=RuntimeError("no modbus")),
         set_schedule_pin=AsyncMock(),
     )
@@ -551,7 +560,7 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
     assert LIVE_UPDATE_INTERVAL.total_seconds() == 60
     assert isinstance(entry.runtime_data, SolplanetRuntimeData)
     assert entry.runtime_data.metadata_coordinator is metadata
-    entry.async_on_unload.assert_called_once_with("remove-listener")
+    assert entry.async_on_unload.call_args_list == [call("remove-listener"), call("remove-bus-listener")]
     listener = metadata.async_add_listener.call_args.args[0]
     assert registry.entries_for_config_entry.call_count == 1
     metadata.last_update_success = False
@@ -564,6 +573,34 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
         entry,
         integration.PLATFORMS,
     )
+
+    # Entities are forgotten when their device is removed from the registry.
+    event_type, forget = hass.bus.async_listen.call_args.args
+    assert event_type == dr.EVENT_DEVICE_REGISTRY_UPDATED
+    known = entry.runtime_data.known_entity_ids
+    inverter_key = ("sensor", INVERTER_IDENTIFIER, "INV-1")
+    meter_key = ("sensor", METER_IDENTIFIER, "MTR-1")
+    for key in (
+        inverter_key,
+        meter_key,
+        ("sensor", BATTERY_IDENTIFIER, "INV-1"),
+        ("switch", BATTERY_IDENTIFIER, "INV-1"),
+    ):
+        known[key].add("unique-id")
+
+    def removed(entry_id: str, *identifiers: tuple[str, str]) -> SimpleNamespace:
+        device = {"config_entry_id": entry_id, "identifiers": list(identifiers)}
+        return SimpleNamespace(data={"action": "remove", "device_id": "device", "device": device})
+
+    forget(SimpleNamespace(data={"action": "update", "device_id": "device", "changes": {}}))
+    forget(removed("other-entry", (DOMAIN, "battery_INV-1")))
+    forget(removed("entry-id", ("other-domain", "battery_INV-1")))
+    assert len(known) == 4
+
+    forget(removed("entry-id", (DOMAIN, "battery_INV-1")))
+    assert set(known) == {inverter_key, meter_key}
+    forget(removed("entry-id", (DOMAIN, "INV-1"), (DOMAIN, "meter_MTR-1")))
+    assert not known
 
 
 @pytest.mark.asyncio

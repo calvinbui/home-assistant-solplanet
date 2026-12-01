@@ -105,8 +105,8 @@ class SolplanetRuntimeData:
 
     api: SolplanetApiAdapter
     data: SolplanetData = field(default_factory=_empty_data)
-    # Key by (platform, device type, serial) so a removed device also forgets
-    # disabled entities, which never receive HA's entity removal callback.
+    # Key by (platform, device type, serial) so removing a device from the registry
+    # also forgets its disabled entities, which never receive HA's entity removal callback.
     known_entity_ids: defaultdict[tuple[str, str, str], set[str]] = field(
         default_factory=lambda: defaultdict(set), init=False
     )
@@ -730,10 +730,6 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         await self._async_update_battery_metadata(inverter_info.inv)
         await self._async_update_meter_metadata(inverter_info.inv)
         self._keep_devices_missing_from_inventory(previous)
-        for key in list(self.runtime.known_entity_ids):
-            _, device_type, device_id = key
-            if device_id not in self.runtime.data[device_type]:
-                del self.runtime.known_entity_ids[key]
         self._new_device_ids = {
             device_type: devices.keys() - previous[device_type].keys()
             for device_type, devices in self.runtime.data.items()

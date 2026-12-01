@@ -1067,6 +1067,7 @@ async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in
     await read(hybrid)
     assert coordinator._new_device_ids == {INVERTER_IDENTIFIER: {"inv"}, BATTERY_IDENTIFIER: {"inv"}}
     battery = runtime.data[BATTERY_IDENTIFIER]["inv"]
+    runtime.known_entity_ids["sensor", BATTERY_IDENTIFIER, "inv"].add("unique-id")
 
     for _ in range(2):
         await read(not_flagged_as_storage)
@@ -1084,6 +1085,8 @@ async def test_metadata_keeps_a_battery_until_it_misses_three_inventory_reads_in
     assert runtime.data[BATTERY_IDENTIFIER] == {}
     assert "Solplanet battery inv was missing from 3 inventory reads in a row" in caplog.text
     assert runtime.data[INVERTER_IDENTIFIER].keys() == {"inv"}
+    # Leaving the inventory does not forget its entities; removing its registry device does.
+    assert runtime.known_entity_ids["sensor", BATTERY_IDENTIFIER, "inv"] == {"unique-id"}
 
     # Once removed it stays removed, and is announced as a new device when it returns.
     await read(not_flagged_as_storage)
