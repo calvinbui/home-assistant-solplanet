@@ -1335,16 +1335,20 @@ async def test_meter_metadata_prefers_app_inventory_and_falls_back() -> None:
     assert runtime.data[METER_IDENTIFIER] == app_meters
     legacy.assert_not_awaited()
 
-    with (
-        patch.object(
-            coordinator,
-            "_async_get_app_meter_inventory",
-            AsyncMock(return_value=None),
-        ),
-        patch.object(coordinator, "_async_update_legacy_meter_metadata", AsyncMock()) as legacy,
-    ):
-        await coordinator._async_update_meter_metadata([])
-    legacy.assert_awaited_once()
+    # Without an app inventory, the legacy one is only read when no app-protocol meter is known.
+    for known_meters, legacy_reads in ((app_meters, 0), ({"meter": {"info": object()}}, 1), ({}, 1)):
+        runtime.data[METER_IDENTIFIER] = known_meters
+        with (
+            patch.object(
+                coordinator,
+                "_async_get_app_meter_inventory",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(coordinator, "_async_update_legacy_meter_metadata", AsyncMock()) as legacy,
+        ):
+            await coordinator._async_update_meter_metadata([])
+        assert legacy.await_count == legacy_reads
+        assert runtime.data[METER_IDENTIFIER] is known_meters
 
 
 @pytest.mark.asyncio
@@ -1606,9 +1610,19 @@ async def test_battery_all_failures_raise_and_empty_inventory_succeeds() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_id", ["legacy", "app"])
-async def test_live_meter_follows_last_successful_inventory(legacy_id: str) -> None:
-    """An old app meter must not intercept polling when discovery falls back to legacy."""
+@pytest.mark.parametrize(
+    "missed_reply",
+    [RuntimeError("app protocol offline"), {"status": 500}, {"status": 200, "payload": {}}],
+    ids=["request-fails", "error-status", "lists-no-meters"],
+)
+async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
+    missed_reply: dict | Exception,
+) -> None:
+    """A missed app inventory must not describe the same meter again through the legacy endpoint.
+
+    The legacy endpoint answers for the same hardware. Reading it here gave the meter a second
+    set of entities, which froze at their last value once the app inventory answered again.
+    """
     hass = HomeAssistant("/tmp")
     api = _api()
     runtime = SolplanetRuntimeData(api)
@@ -1619,29 +1633,80 @@ async def test_live_meter_follows_last_successful_inventory(legacy_id: str) -> N
     app_inventory = {"status": 200, "payload": {"mainMeter": [{"sn": "app"}]}}
     api.client.post.side_effect = [app_inventory, {"status": 200}]
     await read(inverter)
+    meters = runtime.data[METER_IDENTIFIER]
+    assert meters == {"app": {"app_info": {"sn": "app"}, "app_data": None, "meter_req": {}}}
 
-    api.client.post.side_effect = RuntimeError("app protocol offline")
+    # The legacy endpoint would answer for the same serial.
     api.get_meter_info.side_effect = None
-    api.get_meter_info.return_value = SimpleNamespace(sn=legacy_id)
+    api.get_meter_info.return_value = SimpleNamespace(sn="app")
+    api.get_meter_data.return_value = GetMeterDataResponse(tim="legacy", pac=100)
+    api.client.post.side_effect = [missed_reply]
+    await read(inverter)
+
+    api.get_meter_info.assert_not_awaited()
+    api.get_meter_data.assert_not_awaited()
+    assert runtime.data[METER_IDENTIFIER] is meters
+    assert set(meters["app"]) == {"app_info", "app_data", "meter_req"}
+    assert metadata._new_device_ids == {}
+    assert not runtime.missed_inventory_reads.get(METER_IDENTIFIER)
+
+    # The meter is still read through the app protocol.
+    api.client.post.side_effect = [{"status": 200, "payload": {"power": 300}}]
+    await live._async_update_runtime_data()
+    assert meters["app"]["app_data"] == {"power": 300}
+    assert live.failed_device_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_live_meter_polling_skips_an_app_meter_kept_from_an_earlier_inventory() -> None:
+    """A meter left out of the latest app inventory gets no reading and is unavailable."""
+    hass = HomeAssistant("/tmp")
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    metadata = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    live = SolplanetMeterUpdateCoordinator(hass, runtime, _entry(), timedelta(seconds=10))
+    read = _inventory_reader(api, metadata)
+    inverter = GetInverterInfoItemResponse(isn="inv")
+    both = {"status": 200, "payload": {"mainMeter": [{"sn": "old"}], "subMeter": [{"sn": "sub"}]}}
+    replaced = {"status": 200, "payload": {"mainMeter": [{"sn": "new"}], "subMeter": [{"sn": "sub"}]}}
+    api.client.post.side_effect = [both, {"status": 200}, replaced, {"status": 200}]
+    await read(inverter)
+    await read(inverter)
+    assert set(runtime.data[METER_IDENTIFIER]) == {"new", "sub", "old"}
+    assert runtime.missed_inventory_reads[METER_IDENTIFIER] == {"old": 1}
+
+    api.client.post.side_effect = [{"status": 200, "payload": {"power": 300}}]
+    await live._async_update_runtime_data()
+    assert runtime.data[METER_IDENTIFIER]["new"]["app_data"] == {"power": 300}
+    assert runtime.data[METER_IDENTIFIER]["old"]["app_data"] is None
+    assert live.failed_device_ids == {"old"}
+
+
+@pytest.mark.asyncio
+async def test_live_meter_polling_skips_a_legacy_meter_kept_from_an_earlier_inventory() -> None:
+    """A legacy reading belongs to the meter the gateway lists now, not to a kept serial."""
+    hass = HomeAssistant("/tmp")
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    metadata = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    live = SolplanetMeterUpdateCoordinator(hass, runtime, _entry(), timedelta(seconds=10))
+    read = _inventory_reader(api, metadata)
+    inverter = GetInverterInfoItemResponse(isn="inv")
+    api.get_meter_info.side_effect = None
+    api.get_meter_info.return_value = SimpleNamespace(sn="old")
     api.get_meter_data.return_value = GetMeterDataResponse(tim="first", pac=100)
     await read(inverter)
-    assert set(runtime.data[METER_IDENTIFIER]) == {legacy_id, "app"}
-
-    # If neither inventory responds, keep using the last successful protocol.
-    api.get_meter_info.side_effect = RuntimeError("inventory offline")
+    api.get_meter_info.return_value = SimpleNamespace(sn="new")
     await read(inverter)
-    api.client.post.reset_mock()
+    assert set(runtime.data[METER_IDENTIFIER]) == {"new", "old"}
+
+    api.get_meter_data.reset_mock()
     api.get_meter_data.return_value = GetMeterDataResponse(tim="next", pac=200)
     await live._async_update_runtime_data()
-    api.client.post.assert_not_awaited()
-    assert runtime.data[METER_IDENTIFIER][legacy_id]["data"].pac == 200
-    assert live.failed_device_ids == {"app"} - {legacy_id}
-
-    api.client.post.side_effect = [app_inventory, {"status": 200}, {"status": 200, "payload": {"power": 300}}]
-    await read(inverter)
-    await live._async_update_runtime_data()
-    assert runtime.data[METER_IDENTIFIER]["app"]["app_data"] == {"power": 300}
-    assert live.failed_device_ids == {legacy_id} - {"app"}
+    api.get_meter_data.assert_awaited_once_with(submeter=None)
+    assert runtime.data[METER_IDENTIFIER]["new"]["data"].pac == 200
+    assert runtime.data[METER_IDENTIFIER]["old"]["data"].pac == 100
+    assert live.failed_device_ids == {"old"}
 
 
 @pytest.mark.asyncio

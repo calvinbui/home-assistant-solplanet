@@ -947,6 +947,11 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
             if app_meters is not None:
                 self.runtime.data[METER_IDENTIFIER] = app_meters
                 return
+            if any("app_info" in entry for entry in previous.values()):
+                # The legacy endpoint describes the same hardware through another protocol.
+                # Asking it after one missed app inventory would add a second set of entities
+                # for a meter that is already known, so the known meters are left as they are.
+                return
 
         await self._async_update_legacy_meter_metadata(inverter_info, previous)
 
@@ -1038,9 +1043,6 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         submeter_index: int | None,
     ) -> dict[str, Any] | None:
         """Build one legacy meter entry, probing live data on first discovery."""
-        if previous_entry is not None and "app_info" in previous_entry:
-            # The same serial can be rediscovered through a different protocol.
-            previous_entry = None
         entry = dict(previous_entry or {})
         entry["info"] = info
         model_code = (
