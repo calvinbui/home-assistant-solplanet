@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -126,6 +126,13 @@ async def test_number_catalog_values_callbacks_and_capabilities() -> None:
     await number.SolplanetNumber(soc_min, "bat-1", coordinator).async_set_native_value(12)
     coordinator.set_battery_config.assert_awaited_with("bat-1", soc_min=12)
 
+    # Commands that carry no serial name the device they were sent through.
+    await schedule_entity.async_set_native_value(2500)
+    coordinator.set_battery_schedule_pin.assert_awaited_once_with("bat-1", 2500)
+    led_brightness = next(item for item in descriptions if item.key.endswith("led_brightness"))
+    await number.SolplanetNumber(led_brightness, "bat-1", coordinator).async_set_native_value(40)
+    coordinator.set_battery_led_brightness.assert_awaited_once_with(40, sn="bat-1")
+
     without_led = FakeCoordinator(integration_data(led_battery=False))
     assert len(number.create_battery_entities_description(without_led, "bat-1")) == 4
 
@@ -178,6 +185,8 @@ async def test_select_options_mapping_selection_and_refresh() -> None:
     coordinator.set_battery_config.assert_awaited_once_with("bat-1", mode=backup)
     await entity.async_select_option("missing")
     coordinator.set_battery_config.assert_awaited_once()
+    await select.SolplanetSelect(led, "bat-1", coordinator).async_select_option("Mint")
+    coordinator.set_battery_led_color_index.assert_awaited_once_with(2, sn="bat-1")
 
     coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["work_modes"]["all"].append(
         SimpleNamespace(name="Peak shaving")
@@ -233,8 +242,14 @@ async def test_switch_catalog_state_actions_setup_and_discovery() -> None:
     assert inverter.is_on is True
     await inverter.async_turn_off(unused=True)
     await inverter.async_turn_on()
-    assert coordinator.set_inverter_power.await_args_list[0].args == (False,)
-    assert coordinator.set_inverter_power.await_args_list[1].args == (True,)
+    # The serial lets the coordinator refuse a switch whose inverter is no longer listed.
+    assert coordinator.set_inverter_power.await_args_list == [
+        call(False, sn="inv-1"),
+        call(True, sn="inv-1"),
+    ]
+    battery_power = switch.SolplanetSwitch(battery_descriptions[0], "bat-1", coordinator)
+    await battery_power.async_turn_off()
+    coordinator.set_battery_power.assert_awaited_once_with(False, sn="bat-1")
 
     with patch.object(inverter, "_get_value_from_coordinator", side_effect=ValueError):
         assert inverter.is_on is None
@@ -249,6 +264,58 @@ async def test_switch_catalog_state_actions_setup_and_discovery() -> None:
     coordinator.data[BATTERY_IDENTIFIER]["bat-2"] = deepcopy(coordinator.data[BATTERY_IDENTIFIER]["bat-1"])
     discover(entry.entry_id, BATTERY_IDENTIFIER, {"bat-2"})
     assert len(added) == 5
+
+
+@pytest.mark.parametrize(
+    ("module", "device_type", "device_id"),
+    [
+        (binary_sensor, BATTERY_IDENTIFIER, "bat-1"),
+        (button, DONGLE_IDENTIFIER, "dongle-1"),
+        (number, BATTERY_IDENTIFIER, "bat-1"),
+        (select, BATTERY_IDENTIFIER, "bat-1"),
+        (switch, BATTERY_IDENTIFIER, "bat-1"),
+    ],
+)
+async def test_entities_of_a_deleted_device_are_added_again_on_discovery(
+    module, device_type: str, device_id: str
+) -> None:
+    """A device deleted from Home Assistant gets its entities back when it is discovered again."""
+    coordinator = FakeCoordinator()
+    entry, discover, added = await _setup_platform(module, coordinator)
+    initial = len(added)
+    of_device = [
+        entity
+        for entity in added
+        if entity.entity_description.data_field_device_type == device_type and entity._isn == device_id
+    ]
+    assert of_device
+
+    # Deleting the device forgets it; a later inventory lists it again.
+    listed = coordinator.data[device_type][device_id]
+    coordinator.forget_device(device_type, device_id)
+    assert device_id not in coordinator.data[device_type]
+    coordinator.data[device_type][device_id] = listed
+
+    discover(entry.entry_id, device_type, {device_id})
+    assert sorted(entity.unique_id for entity in added[initial:]) == sorted(
+        entity.unique_id for entity in of_device
+    )
+    discover(entry.entry_id, device_type, {device_id})
+    assert len(added) == initial + len(of_device)
+
+
+async def test_work_mode_select_has_no_options_once_its_battery_left_the_inventory() -> None:
+    """A coordinator update for a battery that is no longer in the inventory must not raise."""
+    coordinator = FakeCoordinator()
+    work_mode = select.create_battery_entities_description(coordinator, "bat-1")[0]
+    entity = select.SolplanetSelect(work_mode, "bat-1", coordinator)
+    assert entity.options == ["Self-consumption", "Backup"]
+
+    del coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    with patch.object(SolplanetEntity, "_handle_coordinator_update"):
+        entity._handle_coordinator_update()
+    assert entity.options == []
+    assert not entity.available
 
 
 def _without_more_settings(data: dict) -> dict:

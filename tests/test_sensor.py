@@ -11,6 +11,7 @@ import pytest
 from custom_components.solplanet import sensor
 from custom_components.solplanet.client import GetInverterDataResponse, GetMeterDataResponse
 from custom_components.solplanet.const import (
+    BATTERY_IDENTIFIER,
     INVERTER_IDENTIFIER,
     METER_IDENTIFIER,
 )
@@ -301,6 +302,26 @@ async def test_sensor_setup_imports_full_catalog_and_discovers_devices() -> None
     after_discovery = len(added)
     discover(entry.entry_id, METER_IDENTIFIER, {"meter-2"})
     assert len(added) == after_discovery
+
+
+async def test_sensors_of_a_deleted_device_are_added_again_on_discovery() -> None:
+    """A device deleted from Home Assistant gets its sensors back when it is discovered again."""
+    coordinator = FakeCoordinator()
+    entry, discover, added = await _setup_sensor_platform(coordinator, inverter_listener=False)
+    initial = len(added)
+    of_battery = [
+        entity for entity in added if entity.entity_description.data_field_device_type == BATTERY_IDENTIFIER
+    ]
+    assert of_battery
+
+    listed = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    coordinator.forget_device(BATTERY_IDENTIFIER, "bat-1")
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"] = listed
+
+    discover(entry.entry_id, BATTERY_IDENTIFIER, {"bat-1"})
+    assert sorted(entity.unique_id for entity in added[initial:]) == sorted(
+        entity.unique_id for entity in of_battery
+    )
 
 
 async def test_sensor_metadata_listener_adds_late_inverter_dimensions_once() -> None:

@@ -121,16 +121,11 @@ async def async_setup_entry(
     if api.version == "v2":
         description_factories[INVERTER_IDENTIFIER] = create_inverter_binary_sensors
 
-    known_device_ids = {
-        device_type: set(coordinator.data[device_type]) for device_type in description_factories
-    }
-
-    known_unique_ids: set[str] = set()
-
     def _create_sensors(device_type: str, device_ids: set[str]) -> list[SolplanetBinarySensor]:
         factory = description_factories[device_type]
         sensors: list[SolplanetBinarySensor] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["binary_sensor", device_type, device_id]
             for description in factory(coordinator, device_id):
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:
@@ -143,8 +138,8 @@ async def async_setup_entry(
 
     sensors = [
         sensor
-        for device_type, device_ids in known_device_ids.items()
-        for sensor in _create_sensors(device_type, device_ids)
+        for device_type in description_factories
+        for sensor in _create_sensors(device_type, set(coordinator.data[device_type]))
     ]
 
     @callback
@@ -156,16 +151,12 @@ async def async_setup_entry(
         """Add binary sensors for devices found after setup."""
         if config_entry_id != entry.entry_id or device_type not in description_factories:
             return
-        new_device_ids = device_ids - known_device_ids[device_type]
-        if not new_device_ids:
-            return
-        known_device_ids[device_type].update(new_device_ids)
-        async_add_entities(_create_sensors(device_type, new_device_ids))
+        async_add_entities(_create_sensors(device_type, device_ids))
 
     @callback
     def _async_add_reported_sensors() -> None:
         """Add inverter sensors whose value the inverter first reported after setup."""
-        new_sensors = _create_sensors(INVERTER_IDENTIFIER, known_device_ids[INVERTER_IDENTIFIER])
+        new_sensors = _create_sensors(INVERTER_IDENTIFIER, set(coordinator.data[INVERTER_IDENTIFIER]))
         if new_sensors:
             async_add_entities(new_sensors)
 

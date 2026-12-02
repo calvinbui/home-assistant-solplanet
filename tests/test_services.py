@@ -61,9 +61,17 @@ def test_build_target_extracts_only_supported_target_fields() -> None:
     }
 
 
+def _hybrid(coordinator: FakeCoordinator, *serials: str) -> FakeCoordinator:
+    """List the inverter of each battery: a battery is stored under its inverter's serial."""
+    for serial in serials or ("bat-1",):
+        coordinator.data["inverter"][serial] = {}
+        coordinator.data["battery"].setdefault(serial, {})
+    return coordinator
+
+
 async def _setup_services(coordinator: FakeCoordinator | object | None = None):
     registry = FakeServiceRegistry()
-    coordinator = coordinator or FakeCoordinator()
+    coordinator = coordinator or _hybrid(FakeCoordinator())
     coordinator.api = SimpleNamespace(version="v2")
     entry = SimpleNamespace(entry_id="entry-1", runtime_data=SimpleNamespace(coordinator=coordinator))
     devices = {
@@ -174,16 +182,46 @@ async def test_validate_all_meter_gateways_before_writing() -> None:
 
 async def test_append_targets_the_shared_schedule_only_once() -> None:
     _, registry, coordinator = await _setup_services()
-    coordinator.data["battery"]["bat-2"] = {}
+    _hybrid(coordinator, "bat-2")
     await registry.handlers["set_schedule_slots"](
         _schedule_call(device_id=["battery-device", "second-local-battery"])
     )
     coordinator.modify_battery_schedule.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("action", "method", "fields"),
+    [
+        ("set_schedule_slots", "modify_battery_schedule", _schedule_call().data),
+        ("clear_schedule", "modify_battery_schedule", {"day": "Mon"}),
+        ("replace_schedule_day", "replace_battery_schedule_day", {"day": "Mon", "slots": []}),
+    ],
+)
+@pytest.mark.parametrize(
+    "targets",
+    [["battery-device", "second-local-battery"], ["second-local-battery", "battery-device"]],
+    ids=["stale-last", "stale-first"],
+)
+async def test_schedule_action_is_refused_if_any_battery_on_the_gateway_is_stale(
+    action: str, method: str, fields: dict, targets: list[str]
+) -> None:
+    """One write goes to each gateway, so the stale battery must be caught before one is picked."""
+    _, registry, coordinator = await _setup_services()
+    # The second battery's inverter is kept from an earlier inventory.
+    _hybrid(coordinator, "bat-2")
+    coordinator.unlisted_device_ids["inverter"] = {"bat-2"}
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers[action](_call(**(fields | {"device_id": targets})))
+
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "bat-2"})
+    getattr(coordinator, method).assert_not_awaited()
+    coordinator.async_request_recovery_refresh.assert_called_once_with()
+
+
 async def test_replace_schedule_checks_every_rating_before_writing() -> None:
     hass, registry, first = await _setup_services()
-    second = FakeCoordinator()
+    second = _hybrid(FakeCoordinator())
     second.get_max_inverter_rate_w = Mock(return_value=1000)
     hass.config_entries.async_loaded_entries.return_value.append(
         SimpleNamespace(entry_id="entry-2", runtime_data=SimpleNamespace(coordinator=second))
@@ -203,6 +241,8 @@ async def test_replace_schedule_checks_every_rating_before_writing() -> None:
         ("v1", {}, "meter_power_limit_unsupported_v1"),
         ("v2", {"is_submeter": True}, "invalid_action_target"),
         ("v2", {"app_info": {}}, "invalid_action_target"),
+        # A former main meter keeps its cached reading; only its recorded role counts.
+        ("v2", {"app_info": {}, "app_role": "sub", "app_data": {"power": 1}}, "invalid_action_target"),
     ],
 )
 async def test_meter_actions_reject_unsupported_targets(version, meter, error) -> None:
@@ -501,6 +541,22 @@ async def test_meter_power_handler_builds_absolute_and_percent_payloads() -> Non
     )
 
 
+async def test_retained_meter_cannot_write_to_its_replacement() -> None:
+    _, registry, coordinator = await _setup_services()
+    handler = registry.handlers["set_meter_limit_power"]
+    coordinator.data["meter"]["missing"] = {"app_info": {}, "app_role": "main", "app_data": {}}
+    coordinator.unlisted_device_ids["meter"] = {"missing"}
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await handler(_power_call(device_id=["meter-device", "stale-meter"]))
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "missing"})
+    coordinator.set_meter_power_limit.assert_not_awaited()
+    coordinator.async_request_recovery_refresh.assert_called_once_with()
+
+    await handler(_power_call(device_id="meter-device"))
+    coordinator.set_meter_power_limit.assert_awaited_once()
+
+
 async def test_meter_power_rate_limit_and_target_failures() -> None:
     """Rated-power validation uses the inverter rating and reports unresolved meters."""
     _hass, registry, coordinator = await _setup_services()
@@ -602,7 +658,8 @@ async def test_compatibility_meter_power_handler_builds_setmeter_payload() -> No
             "offset": 0,
             "target": 500,
             "abs": 0,
-        }
+        },
+        sn="meter-1",
     )
 
     await registry.handlers["set_compatibility_meter_power_limit"](

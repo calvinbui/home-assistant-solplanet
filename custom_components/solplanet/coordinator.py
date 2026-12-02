@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import monotonic
-from typing import Any, cast, override
+from typing import Any, NoReturn, cast, override
 
 from aiohttp import ClientResponseError
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -59,7 +61,15 @@ def error_detail(err: Exception) -> str:
 LIVE_UPDATE_INTERVAL = timedelta(seconds=60)
 METADATA_UPDATE_INTERVAL = timedelta(hours=1)
 FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
+# One extra inventory read per gateway in this time, after a device goes missing from the
+# inventory or a command is refused because its device is not reported.
+RECOVERY_REFRESH_COOLDOWN = FAILED_UPDATE_INTERVAL
 MAX_FAILED_UPDATES = 3
+
+# Which list of the app meter inventory named a meter. Each list only speaks for its own role.
+APP_METER_ROLE = "app_role"
+APP_METER_MAIN = "main"
+APP_METER_SUB = "sub"
 
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
 type ScheduleSlots = dict[str, list[ScheduleSlot]]
@@ -82,15 +92,25 @@ class SolplanetRuntimeData:
 
     api: SolplanetApiAdapter
     data: SolplanetData = field(default_factory=_empty_data)
+    # Unique IDs each platform has created, keyed by (platform, device type, serial), so a
+    # deleted device can be forgotten as a whole, including its disabled entities.
+    known_entity_ids: defaultdict[tuple[str, str, str], set[str]] = field(
+        default_factory=lambda: defaultdict(set), init=False
+    )
+    # Known devices that the latest inventory of their type left out. They keep their entry.
+    unlisted_device_ids: dict[str, set[str]] = field(default_factory=dict, init=False)
+    # The one app-protocol meter the gateway's live reading, power-limit settings and
+    # power-limit commands belong to. Cached fields must not decide this: they outlive it.
+    app_main_meter_id: str | None = field(default=None, init=False)
     coordinator_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    metadata_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
+    metadata_coordinator: SolplanetMetadataUpdateCoordinator | None = field(default=None, init=False)
     inverter_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
     battery_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
     meter_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
     dongle_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
 
     @property
-    def coordinator(self) -> SolplanetDataUpdateCoordinator:
+    def coordinator(self) -> SolplanetMetadataUpdateCoordinator:
         """Return the metadata coordinator used as the integration controller."""
         if self.metadata_coordinator is None:
             raise RuntimeError("Solplanet metadata coordinator is not initialized")
@@ -110,6 +130,22 @@ class SolplanetRuntimeData:
             coordinator = self.dongle_coordinator
 
         return coordinator or self.coordinator
+
+    def is_listed(self, device_type: str, device_id: str) -> bool:
+        """Return whether the latest inventory lists a device."""
+        return device_id in self.data[device_type] and device_id not in self.unlisted_device_ids.get(
+            device_type, ()
+        )
+
+    def forget_device(self, device_type: str, device_id: str) -> None:
+        """Drop a device that is being deleted from Home Assistant.
+
+        Its entities go with it, so the platforms must add them again if it is listed later.
+        """
+        self.data[device_type].pop(device_id, None)
+        self.unlisted_device_ids.get(device_type, set()).discard(device_id)
+        for key in [key for key in self.known_entity_ids if key[1:] == (device_type, device_id)]:
+            del self.known_entity_ids[key]
 
     def store_battery_info(self, sn: str, info: GetBatteryInfoResponse) -> None:
         """Store a verified battery configuration and notify its entities."""
@@ -141,6 +177,41 @@ class SolplanetRuntimeData:
 
 
 type SolplanetConfigEntry = ConfigEntry[SolplanetRuntimeData]
+
+
+def _refuse_unreported_device(runtime: SolplanetRuntimeData, sn: str) -> NoReturn:
+    """Refuse a command through a device the gateway does not report, and look for it again."""
+    runtime.coordinator.async_request_recovery_refresh()
+    raise ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="device_not_reported",
+        translation_placeholders={"serial": sn},
+    )
+
+
+def validate_gateway_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
+    """Only send a command that carries no serial through a device whose inverter is listed.
+
+    Such a command acts on whatever hardware the gateway has now, so sending it through a
+    device kept from an earlier inventory could reach its replacement. A battery is stored
+    under the serial of its inverter, so the same check covers both. A battery that is left
+    out while its inverter is still listed is the same hardware and stays writable.
+    """
+    if not runtime.is_listed(INVERTER_IDENTIFIER, sn):
+        _refuse_unreported_device(runtime, sn)
+
+
+def validate_meter_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
+    """Gateway-wide meter commands may only target a currently listed main meter."""
+    meter = runtime.data[METER_IDENTIFIER].get(sn)
+    if meter is None or not runtime.is_listed(METER_IDENTIFIER, sn):
+        _refuse_unreported_device(runtime, sn)
+    if meter.get("is_submeter") or ("app_info" in meter and sn != runtime.app_main_meter_id):
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_action_target",
+            translation_placeholders={"target": sn},
+        )
 
 
 class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
@@ -190,15 +261,18 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         Some features (export limits, schedule power) should scale to the inverter rating
         rather than using hard-coded defaults.
         """
-        rates: list[int] = []
+        # An inverter kept from an earlier inventory may have been replaced by a smaller one,
+        # so its rating only counts while no listed inverter reports one.
+        listed: list[int] = []
+        kept: list[int] = []
         invs = self.data.get(INVERTER_IDENTIFIER, {}) if isinstance(self.data, dict) else {}
-        for inv_entry in invs.values():
+        for serial, inv_entry in invs.items():
             info = inv_entry.get("info") if isinstance(inv_entry, dict) else None
             rate = getattr(info, "rate", None)
             if isinstance(rate, int) and rate > 0:
-                rates.append(rate)
+                (listed if self.runtime.is_listed(INVERTER_IDENTIFIER, serial) else kept).append(rate)
 
-        return max(rates) if rates else 10000
+        return max(listed or kept, default=10000)
 
     @override
     async def _async_update_data(self) -> SolplanetData:
@@ -250,10 +324,11 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             _LOGGER.info("Solplanet %s %s is available again", self._source_name, device_id)
         self._logged_unavailable_device_ids = set(failures)
 
-    async def set_inverter_power(self, on: bool) -> None:
+    async def set_inverter_power(self, on: bool, *, sn: str) -> None:
         """Set inverter power (offset 200). 1=on, 0=off."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 await self.__api.modbus_write_single_holding_register(
                     data_type=DataType.U16,
                     device_address=3,
@@ -267,6 +342,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="modbus_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -324,7 +401,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
-    async def set_meter_power_limit(self, payload: dict) -> None:
+    async def set_meter_power_limit(self, payload: dict, *, sn: str) -> None:
         """Set meter power limit / zero export configuration (V2 app-protocol).
 
         This is a generic wrapper around:
@@ -336,30 +413,30 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="meter_power_limit_unsupported_v1",
             )
 
-        try:
-            async with self.runtime.coordinator_lock:
+        async with self.runtime.coordinator_lock:
+            validate_meter_write_target(self.runtime, sn)
+            try:
                 rsp = await self.__api.client.post(
                     "setting.cgi",
                     {"cmd": "set_meter_req", "payload": payload},
                 )
-
-        except ClientResponseError as err:
-            if err.status == 404:
+            except ClientResponseError as err:
+                if err.status == 404:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="meter_power_limit_unavailable",
+                    ) from err
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
-                    translation_key="meter_power_limit_unavailable",
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
                 ) from err
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+            except Exception as err:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
+                ) from err
 
         # Expected success response:
         # {"cmd": "set_meter_rsp", "status": 200}
@@ -372,7 +449,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
 
         self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
 
-    async def set_compatibility_meter_power_limit(self, payload: dict) -> None:
+    async def set_compatibility_meter_power_limit(self, payload: dict, *, sn: str) -> None:
         """Set the simpler meter power-limit configuration used by some V2 firmware."""
         if self.__api.version != "v2":
             raise HomeAssistantError(
@@ -380,18 +457,19 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="meter_power_limit_unsupported_v1",
             )
 
-        try:
-            async with self.runtime.coordinator_lock:
+        async with self.runtime.coordinator_lock:
+            validate_meter_write_target(self.runtime, sn)
+            try:
                 rsp = await self.__api.client.post(
                     "setting.cgi",
                     {"device": 3, "action": "setmeter", "value": payload},
                 )
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_meter_power_limit_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+            except Exception as err:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_meter_power_limit_failed",
+                    translation_placeholders={"error": error_detail(err)},
+                ) from err
 
         if not isinstance(rsp, dict) or rsp.get("dat") != "ok":
             raise HomeAssistantError(
@@ -402,10 +480,11 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
 
         self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
 
-    async def _write_battery_more_setting(self, register_offset: int, value: int) -> None:
+    async def _write_battery_more_setting(self, register_offset: int, value: int, sn: str) -> None:
         """Write a battery "More Settings" register via Modbus (function 0x10)."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 await self.__api.modbus_write_multiple_holding_registers(
                     device_address=3,
                     register_address=40001 + register_offset,
@@ -417,6 +496,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="modbus_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -424,21 +505,21 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
-    async def set_battery_power(self, on: bool) -> None:
+    async def set_battery_power(self, on: bool, *, sn: str) -> None:
         """Set battery power (offset 1500). 1=on, 0=shutdown."""
-        await self._write_battery_more_setting(register_offset=1500, value=1 if on else 0)
+        await self._write_battery_more_setting(register_offset=1500, value=1 if on else 0, sn=sn)
 
-    async def set_battery_sleep_enabled(self, enabled: bool) -> None:
+    async def set_battery_sleep_enabled(self, enabled: bool, *, sn: str) -> None:
         """Set battery sleep enabled flag (offset 1501). 0=enabled, 1=disabled."""
-        await self._write_battery_more_setting(register_offset=1501, value=0 if enabled else 1)
+        await self._write_battery_more_setting(register_offset=1501, value=0 if enabled else 1, sn=sn)
 
-    async def set_battery_led_color_index(self, index: int) -> None:
+    async def set_battery_led_color_index(self, index: int, *, sn: str) -> None:
         """Set battery LED color index (offset 1502)."""
-        await self._write_battery_more_setting(register_offset=1502, value=int(index))
+        await self._write_battery_more_setting(register_offset=1502, value=int(index), sn=sn)
 
-    async def set_battery_led_brightness(self, brightness: int) -> None:
+    async def set_battery_led_brightness(self, brightness: int, *, sn: str) -> None:
         """Set battery LED brightness percent (offset 1503)."""
-        await self._write_battery_more_setting(register_offset=1503, value=int(brightness))
+        await self._write_battery_more_setting(register_offset=1503, value=int(brightness), sn=sn)
 
     async def set_battery_config(
         self,
@@ -528,6 +609,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         """
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 current = await self.__api.get_schedule()
                 raw = current.get("raw")
                 if not BatterySchedule.is_complete(raw):
@@ -574,6 +656,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         """Replace one day using a fresh schedule and write the full update once."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 current = await self.__api.get_schedule()
                 current_slots = current["slots"]
                 raw_schedule = current.get("raw")
@@ -601,6 +684,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="battery_operation_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -608,10 +693,13 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_placeholders={"error": error_detail(err)},
             ) from err
 
-    async def set_battery_schedule_power(self, pin: int | None = None, pout: int | None = None) -> None:
+    async def set_battery_schedule_power(
+        self, pin: int | None = None, pout: int | None = None, *, sn: str
+    ) -> None:
         """Set battery schedule power settings."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_power(pin, pout)
                 schedule = await self._async_read_back_schedule(
                     {key: value for key, value in (("Pin", pin), ("Pout", pout)) if value is not None}
@@ -622,6 +710,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="battery_operation_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -633,6 +723,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         """Set battery schedule pin."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_pin(pin)
                 schedule = await self._async_read_back_schedule({"Pin": pin})
             self._publish_schedule_read_back(schedule)
@@ -641,6 +732,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="battery_operation_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -652,6 +745,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         """Set battery schedule pout."""
         try:
             async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_pout(pout)
                 schedule = await self._async_read_back_schedule({"Pout": pout})
             self._publish_schedule_read_back(schedule)
@@ -660,6 +754,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_domain=DOMAIN,
                 translation_key="battery_operation_unsupported_v1",
             ) from err
+        except ServiceValidationError:
+            raise
         except Exception as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -681,6 +777,19 @@ def _legacy_meter_payload_looks_valid(meter_data: object) -> bool:
         isinstance(value := getattr(meter_data, attribute, None), int | float) and value != 0
         for attribute in ("pac", "itd", "otd", "iet", "oet")
     )
+
+
+def _app_meter_id(meter: object) -> str | None:
+    """Return the ID of an app-protocol meter record, or None when it cannot be identified."""
+    if not isinstance(meter, dict):
+        return None
+    serial = meter.get("sn")
+    if isinstance(serial, str) and serial:
+        return serial
+    address = meter.get("address")
+    if (isinstance(address, int) and not isinstance(address, bool)) or (isinstance(address, str) and address):
+        return f"addr_{address}"
+    return None
 
 
 def _is_enabled(value: object) -> bool:
@@ -706,6 +815,9 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     ) -> None:
         """Initialize the hourly metadata coordinator."""
         self._new_device_ids: dict[str, set[str]] = {}
+        self._device_went_missing = False
+        self._recovery_refresh_allowed_at = 0.0
+        self._cancel_deferred_recovery_refresh: CALLBACK_TYPE | None = None
         super().__init__(
             hass,
             runtime,
@@ -718,32 +830,82 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
     @override
     async def _async_update_data(self) -> SolplanetData:
         """Refresh metadata, then announce devices first seen by this update."""
-        data = await super()._async_update_data()
+        try:
+            data = await super()._async_update_data()
 
-        coordinators = {
-            INVERTER_IDENTIFIER: self.runtime.inverter_coordinator,
-            BATTERY_IDENTIFIER: self.runtime.battery_coordinator,
-            METER_IDENTIFIER: self.runtime.meter_coordinator,
-            DONGLE_IDENTIFIER: self.runtime.dongle_coordinator,
-        }
-        for device_type, device_ids in self._new_device_ids.items():
-            if coordinator := coordinators[device_type]:
-                await coordinator.async_refresh()
-            async_dispatcher_send(
-                self.hass,
-                DISCOVERY_SIGNAL,
-                self.config_entry_id,
-                device_type,
-                device_ids,
+            coordinators = {
+                INVERTER_IDENTIFIER: self.runtime.inverter_coordinator,
+                BATTERY_IDENTIFIER: self.runtime.battery_coordinator,
+                METER_IDENTIFIER: self.runtime.meter_coordinator,
+                DONGLE_IDENTIFIER: self.runtime.dongle_coordinator,
+            }
+            for device_type, device_ids in self._new_device_ids.items():
+                if coordinator := coordinators[device_type]:
+                    await coordinator.async_refresh()
+                async_dispatcher_send(
+                    self.hass,
+                    DISCOVERY_SIGNAL,
+                    self.config_entry_id,
+                    device_type,
+                    device_ids,
+                )
+
+            self._new_device_ids = {}
+            return data
+        finally:
+            if self._device_went_missing:
+                # However many devices this inventory left out, one follow-up read is enough.
+                self._device_went_missing = False
+                self.async_request_recovery_refresh(defer=True)
+
+    @callback
+    def async_request_recovery_refresh(self, *, defer: bool = False) -> None:
+        """Read the inventory again soon, at most once per cooldown for this gateway.
+
+        One odd reply can leave a device out of the inventory, and it then stays unlisted
+        until the next hourly refresh. This is requested when a device goes missing and when
+        a command is refused because its device is not reported, so a reply that lists the
+        device again is picked up without waiting that long.
+
+        A request during the cooldown is dropped, unless `defer` is set: then one check is
+        scheduled for the end of the cooldown. The refresh never overlaps the one that asks
+        for it: Home Assistant runs a coordinator's refreshes one at a time.
+        """
+        remaining = self._recovery_refresh_allowed_at - monotonic()
+        if remaining <= 0:
+            self._async_start_recovery_refresh()
+        elif defer and self._cancel_deferred_recovery_refresh is None:
+            self._cancel_deferred_recovery_refresh = async_call_later(
+                self.hass, remaining, self._async_start_recovery_refresh
             )
 
-        self._new_device_ids = {}
-        return data
+    @callback
+    def _async_start_recovery_refresh(self, _now: datetime | None = None) -> None:
+        """Request the inventory read and start the cooldown."""
+        self._async_cancel_deferred_recovery_refresh()
+        self._recovery_refresh_allowed_at = monotonic() + RECOVERY_REFRESH_COOLDOWN.total_seconds()
+        # Started on the next loop iteration, once a refresh that asked for this has finished.
+        # Home Assistant would otherwise find that refresh still running and wait out its
+        # request cooldown before reading the inventory.
+        self.hass.async_create_task(self.async_request_refresh(), eager_start=False)
+
+    @callback
+    def _async_cancel_deferred_recovery_refresh(self) -> None:
+        """Drop a check that is waiting for the cooldown to end."""
+        if self._cancel_deferred_recovery_refresh is not None:
+            self._cancel_deferred_recovery_refresh()
+            self._cancel_deferred_recovery_refresh = None
+
+    @override
+    async def async_shutdown(self) -> None:
+        """Stop polling, including a recovery check that is still waiting."""
+        self._async_cancel_deferred_recovery_refresh()
+        await super().async_shutdown()
 
     @override
     async def _async_update_runtime_data(self) -> None:
         """Refresh inventory and configuration data."""
-        previous_ids = {device_type: set(devices) for device_type, devices in self.runtime.data.items()}
+        previous = self.runtime.data.copy()
         inverter_info = await self.api.get_inverter_info()
         if not inverter_info.inv:
             raise RuntimeError("No inverters returned by the inventory endpoint")
@@ -751,14 +913,50 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         if self.api.version == "v2":
             await self._async_update_dongle_metadata()
 
+        # Kept devices are restored as soon as their inventory is rebuilt, so they never
+        # disappear from the cache while the requests that follow are awaited.
         await self._async_update_inverter_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(INVERTER_IDENTIFIER, previous)
         await self._async_update_battery_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(BATTERY_IDENTIFIER, previous)
         await self._async_update_meter_metadata(inverter_info.inv)
+        self._keep_devices_missing_from_inventory(METER_IDENTIFIER, previous)
         self._new_device_ids = {
-            device_type: set(devices) - previous_ids[device_type]
+            device_type: devices.keys() - previous[device_type].keys()
             for device_type, devices in self.runtime.data.items()
-            if set(devices) - previous_ids[device_type]
+            if devices.keys() - previous[device_type].keys()
         }
+
+    def _keep_devices_missing_from_inventory(self, device_type: str, previous: SolplanetData) -> None:
+        """Keep a known device that a fresh inventory leaves out.
+
+        The dongle can answer the inventory request with a reply that omits a device, or that
+        does not mark a hybrid inverter as a storage model. Such a reply is no proof that the
+        hardware is gone, so the device keeps its entry and its entities until it is deleted
+        in Home Assistant. Inverters and batteries can still be polled by serial. Meter endpoints
+        lack a serial selector, so only meters in the latest inventory receive live readings.
+        """
+        current = self.runtime.data[device_type]
+        if current is previous[device_type]:
+            # No fresh inventory for this endpoint; its devices stay as they are.
+            return
+        was_unlisted = self.runtime.unlisted_device_ids.get(device_type, set())
+        for device_id in was_unlisted & current.keys():
+            _LOGGER.info("Solplanet %s %s is listed in the inventory again", device_type, device_id)
+        unlisted: set[str] = set()
+        for device_id, entry in previous[device_type].items():
+            if device_id in current:
+                continue
+            if device_id not in was_unlisted:
+                _LOGGER.info(
+                    "Solplanet %s %s is missing from the inventory; keeping it until it is deleted",
+                    device_type,
+                    device_id,
+                )
+                self._device_went_missing = True
+            unlisted.add(device_id)
+            current[device_id] = entry
+        self.runtime.unlisted_device_ids[device_type] = unlisted
 
     async def _async_update_dongle_metadata(self) -> None:
         """Refresh dongle identity and network information."""
@@ -910,17 +1108,37 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         previous = self.runtime.data[METER_IDENTIFIER]
 
         if self.api.version == "v2":
-            app_meters = await self._async_get_app_meter_inventory(previous)
-            if app_meters is not None:
-                self.runtime.data[METER_IDENTIFIER] = app_meters
+            inventory = await self._async_get_app_meter_inventory(previous)
+            app_meter_known = any("app_info" in entry for entry in previous.values())
+            if inventory is not None and (inventory[0] or app_meter_known):
+                # An inventory that lists no meters is still an inventory: the known ones it
+                # leaves out are kept, but they are no longer listed.
+                self.runtime.data[METER_IDENTIFIER], self.runtime.app_main_meter_id = inventory
+                return
+            if app_meter_known:
+                # The legacy endpoint describes the same hardware through another protocol.
+                # Asking it after one missed app inventory would add a second set of entities
+                # for a meter that is already known, so the known meters are left as they are.
                 return
 
         await self._async_update_legacy_meter_metadata(inverter_info, previous)
 
     async def _async_get_app_meter_inventory(
         self, previous: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]] | None:
-        """Return app-protocol meter inventory, or None when unsupported/empty."""
+    ) -> tuple[dict[str, dict[str, Any]], str | None] | None:
+        """Return the app-protocol meters the gateway lists and which one is its main meter.
+
+        None means the reply says nothing about the meters.
+
+        The reply names main meters and sub-meters in separate lists, and each list is only
+        evidence for its own role. An empty `mainMeter` list means no main meter is listed; a
+        missing list, or one with a record that cannot be identified, means nothing, so the
+        known meters of that role stay listed. A reply without either list is no inventory.
+
+        The gateway's live reading, its power-limit settings and its power-limit commands all
+        belong to one meter: the first main meter the reply names. A meter that is merely kept
+        listed because its list was unusable does not take that place.
+        """
         try:
             response = await self.api.client.post(
                 "getting.cgi",
@@ -932,34 +1150,75 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         if not isinstance(response, dict) or response.get("status") != 200:
             return None
-
-        payload = response.get("payload") or {}
-        main_meters = payload.get("mainMeter") or []
-        sub_meters = payload.get("subMeter") or []
-        meter_records = [meter for meter in [*main_meters, *sub_meters] if isinstance(meter, dict)]
-        if not meter_records:
+        payload = response.get("payload")
+        if not isinstance(payload, dict):
             return None
 
-        primary_id = main_meters[0].get("sn") if main_meters and isinstance(main_meters[0], dict) else None
         updated: dict[str, dict[str, Any]] = {}
+        complete_roles: set[str] = set()
+        main_id: str | None = None
+        for role, key in ((APP_METER_MAIN, "mainMeter"), (APP_METER_SUB, "subMeter")):
+            records = payload.get(key)
+            if not isinstance(records, list):
+                continue
+            complete = True
+            for meter in records:
+                meter_id = _app_meter_id(meter)
+                if meter_id is None:
+                    # Not a device, and its list is no longer proof that another meter is gone.
+                    complete = False
+                    continue
+                if meter_id in updated:
+                    continue
+                entry = dict(previous.get(meter_id, {}))
+                entry["app_info"] = meter
+                entry[APP_METER_ROLE] = role
+                updated[meter_id] = entry
+                if role == APP_METER_MAIN and main_id is None:
+                    main_id = meter_id
+            if complete:
+                complete_roles.add(role)
+        if not updated and not complete_roles:
+            return None
 
-        for meter in meter_records:
-            meter_id = meter.get("sn") or f"addr_{meter.get('address')}"
-            entry = dict(previous.get(meter_id, {}))
-            entry["app_info"] = meter
-            updated[meter_id] = entry
+        for meter_id, entry in previous.items():
+            if (
+                meter_id not in updated
+                and "app_info" in entry
+                and entry.get(APP_METER_ROLE) not in complete_roles
+                and self.runtime.is_listed(METER_IDENTIFIER, meter_id)
+            ):
+                # Its list was missing or unusable, which is no evidence that it is gone.
+                updated[meter_id] = entry
 
-        target_id = primary_id or next(iter(updated))
-        updated[target_id].setdefault("app_data", None)
+        kept_main_id = self.runtime.app_main_meter_id
+        if (
+            main_id is None
+            and APP_METER_MAIN not in complete_roles
+            and kept_main_id in updated
+            and updated[kept_main_id][APP_METER_ROLE] == APP_METER_MAIN
+        ):
+            # The reply named no main meter and did not say there is none.
+            main_id = kept_main_id
+
+        for meter_id, entry in updated.items():
+            if meter_id != main_id:
+                # The reading and settings cached here now belong to another meter, or to none.
+                updated[meter_id] = {
+                    key: value for key, value in entry.items() if key not in ("app_data", "meter_req")
+                }
+        if main_id is None:
+            return updated, None
+        updated[main_id].setdefault("app_data", None)
 
         try:
             response = await self.api.client.post("getting.cgi", {"cmd": "get_meter_req"})
             if isinstance(response, dict) and response.get("status") == 200:
-                updated[target_id]["meter_req"] = response.get("payload") or {}
+                updated[main_id]["meter_req"] = response.get("payload") or {}
         except Exception as err:
             _LOGGER.debug("Failed fetching meter configuration: %s", err, exc_info=True)
 
-        return updated
+        return updated, main_id
 
     async def _async_update_legacy_meter_metadata(
         self,
@@ -1235,19 +1494,26 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
     @override
     async def _async_update_runtime_data(self) -> None:
         """Refresh app-protocol or legacy meter telemetry."""
-        entries = self.runtime.data[METER_IDENTIFIER]
+        # Both protocols address the current meter(s), not a retained serial.
+        # Never route a fresh reading to a device omitted by the last inventory.
+        retained = self.runtime.unlisted_device_ids.get(METER_IDENTIFIER, set())
+        entries = {
+            sn: entry for sn, entry in self.runtime.data[METER_IDENTIFIER].items() if sn not in retained
+        }
         app_meter_ids = [meter_id for meter_id, entry in entries.items() if "app_info" in entry]
 
         if app_meter_ids:
-            response = await self.api.client.post("getting.cgi", {"cmd": "get_meter_data_req"})
-            if not isinstance(response, dict) or response.get("status") != 200:
-                raise RuntimeError(f"Unexpected get_meter_data response: {response}")
-            target_id = next(
-                (meter_id for meter_id in app_meter_ids if "app_data" in entries[meter_id]),
-                app_meter_ids[0],
-            )
-            entries[target_id]["app_data"] = response.get("payload") or {}
-            self._set_failed_devices({}, {target_id})
+            # The reading is the main meter's. Without a listed main meter it belongs to none.
+            target_id = self.runtime.app_main_meter_id
+            if target_id not in entries:
+                target_id = None
+            if target_id is not None:
+                response = await self.api.client.post("getting.cgi", {"cmd": "get_meter_data_req"})
+                if not isinstance(response, dict) or response.get("status") != 200:
+                    raise RuntimeError(f"Unexpected get_meter_data response: {response}")
+                entries[target_id]["app_data"] = response.get("payload") or {}
+            self._set_failed_devices({}, set() if target_id is None else {target_id})
+            self.failed_device_ids.update(retained)
             return
 
         failures: dict[str, Exception] = {}
@@ -1264,6 +1530,7 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         successful_ids = entries.keys() - failures.keys()
         self._set_failed_devices(failures, successful_ids)
+        self.failed_device_ids.update(retained)
         if failures and not successful_ids:
             raise next(reversed(failures.values()))
 

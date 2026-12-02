@@ -1366,12 +1366,12 @@ async def async_setup_entry(
         BATTERY_IDENTIFIER: create_battery_entities_description,
         METER_IDENTIFIER: create_meter_entities_description,
     }
-    known_unique_ids: set[str] = set()
 
     def _create_sensors(device_type: str, device_ids: set[str]) -> list[SolplanetSensor]:
         factory = description_factories[device_type]
         new_sensors: list[SolplanetSensor] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["sensor", device_type, device_id]
             for description in factory(coordinator, device_id):
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:

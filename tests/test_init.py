@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.typing import UNDEFINED
 from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.solplanet as integration
+from custom_components.solplanet.client import (
+    BatterySchedule,
+    GetBatteryDataResponse,
+    GetBatteryInfoResponse,
+    GetInverterDataResponse,
+    GetInverterInfoItemResponse,
+    GetInverterInfoResponse,
+)
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     CONF_INTERVAL,
@@ -269,8 +279,8 @@ def test_register_devices_labels_indexed_sub_meter() -> None:
     assert calls[1]["identifiers"] == {(DOMAIN, "meter_INV_sub1")}
 
 
-def test_register_devices_removes_only_authoritatively_stale_devices() -> None:
-    """A complete inventory removes stale devices and leaves other entries alone."""
+def test_register_devices_never_removes_a_device() -> None:
+    """A device the inventory does not list stays until the user deletes it."""
     inverter_info = SimpleNamespace(
         isn="INV-1",
         model="ASW5000",
@@ -290,11 +300,6 @@ def test_register_devices_removes_only_authoritatively_stale_devices() -> None:
     entry = SimpleNamespace(entry_id="entry-id", runtime_data=runtime)
     registry = _registry(
         _device("current-inverter", (DOMAIN, "INV-1")),
-        _device(
-            "current-multi-identifier",
-            (DOMAIN, "INV-1"),
-            (DOMAIN, "OLD-ALIAS"),
-        ),
         _device("stale-inverter", (DOMAIN, "OLD-INV")),
         _device("stale-battery", (DOMAIN, "battery_OLD-BAT")),
         _device("current-dongle", (DOMAIN, "dongle_DG-1")),
@@ -306,18 +311,14 @@ def test_register_devices_removes_only_authoritatively_stale_devices() -> None:
 
     integration._register_devices(registry, entry)
 
-    assert registry.async_remove_device.call_args_list == [
-        call("stale-inverter"),
-        call("stale-battery"),
-        call("stale-dongle"),
-        call("stale-meter"),
-    ]
+    assert registry.async_get_or_create.call_count == 3
+    registry.async_remove_device.assert_not_called()
     registry.async_update_device.assert_not_called()
     registry.entries_for_config_entry.assert_called_with("entry-id")
 
 
-def test_register_devices_preserves_uncertain_dongle_and_meter_entries() -> None:
-    """Empty optional endpoint caches are not proof that their devices vanished."""
+def test_register_devices_links_the_configured_mac_to_a_v1_inverter() -> None:
+    """Without a dongle device, the first inverter carries the configured MAC address."""
     inverter_info = SimpleNamespace(
         isn="INV-1",
         model="ASW5000",
@@ -338,55 +339,299 @@ def test_register_devices_preserves_uncertain_dongle_and_meter_entries() -> None
             },
         ),
     )
-    registry = _registry(
-        _device("stale-dongle", (DOMAIN, "dongle_OLD-DG")),
-        _device("stale-meter", (DOMAIN, "meter_OLD-METER")),
-        _device("current-battery", (DOMAIN, "battery_BAT-PRESENT")),
-        _device("stale-battery", (DOMAIN, "battery_OLD-BAT")),
-    )
+    registry = _registry()
 
     integration._register_devices(registry, entry)
 
     assert registry.async_get_or_create.call_args.kwargs["connections"] == {
         (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff")
     }
-    registry.async_remove_device.assert_called_once_with("stale-battery")
+    registry.async_remove_device.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_manual_device_removal_requires_a_stale_solplanet_identifier() -> None:
-    """The registry delete button is allowed only for absent Solplanet devices."""
-    inverter_info = SimpleNamespace(isn="INV-1")
-    entry = SimpleNamespace(
-        runtime_data=SimpleNamespace(
-            data={
-                DONGLE_IDENTIFIER: {},
-                INVERTER_IDENTIFIER: {"INV-1": {"info": inverter_info}},
-                BATTERY_IDENTIFIER: {},
-                METER_IDENTIFIER: {},
+def _hybrid_system_api() -> SimpleNamespace:
+    """Return an API double for one hybrid inverter with a battery behind a dongle."""
+
+    async def get(endpoint: str) -> dict:
+        return {"psn": "DG-1", "ethmac": "AABBCCDDEEFF"} if endpoint == "getdev.cgi" else {}
+
+    return SimpleNamespace(
+        version="v2",
+        client=SimpleNamespace(
+            get=AsyncMock(side_effect=get),
+            post=AsyncMock(side_effect=RuntimeError("no app protocol")),
+        ),
+        get_inverter_info=AsyncMock(),
+        get_inverter_data=AsyncMock(return_value=GetInverterDataResponse(pac=1000)),
+        get_battery_info=AsyncMock(
+            return_value=GetBatteryInfoResponse(type=1, mod_r=2, discharge_max=10, charge_max=90)
+        ),
+        get_battery_data=AsyncMock(return_value=GetBatteryDataResponse(soc=55, pb=500)),
+        get_meter_info=AsyncMock(side_effect=RuntimeError("no meter")),
+        get_schedule=AsyncMock(
+            return_value={
+                "Pin": 1000,
+                "Pout": 900,
+                "raw": {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900},
+                "slots": {},
             }
-        )
+        ),
+        modbus_read_holding_registers=AsyncMock(side_effect=RuntimeError("no modbus")),
+        set_schedule_pin=AsyncMock(),
     )
 
-    assert not await integration.async_remove_config_entry_device(
-        SimpleNamespace(), entry, _device("current", (DOMAIN, "INV-1"))
+
+async def test_battery_left_out_of_the_inventory_stays_until_it_is_deleted(
+    hass, enable_custom_integrations, caplog
+) -> None:
+    """Issue #42: a reply that drops the battery must not cost its device or its entities."""
+    api = _hybrid_system_api()
+    device_registry = dr.async_get(hass)
+
+    def inventory(mty: int | None) -> GetInverterInfoResponse:
+        return GetInverterInfoResponse(inv=[GetInverterInfoItemResponse(isn="INV-1", mty=mty, model="SH")])
+
+    def battery_device() -> dr.DeviceEntry | None:
+        return device_registry.async_get_device_by_identifier((DOMAIN, "battery_INV-1"), entry.entry_id)
+
+    def battery_entity_ids() -> set[str]:
+        if (device := battery_device()) is None:
+            return set()
+        return {
+            item.entity_id
+            for item in er.async_entries_for_device(
+                er.async_get(hass), device.id, include_disabled_entities=True
+            )
+        }
+
+    async def refresh() -> None:
+        await metadata.async_refresh()
+        await hass.async_block_till_done()
+
+    async def delete(device: dr.DeviceEntry) -> bool:
+        """Delete a device the way the device page does."""
+        if allowed := await integration.async_remove_config_entry_device(hass, entry, device):
+            device_registry.async_remove_device(device.id)
+            await hass.async_block_till_done()
+        return allowed
+
+    api.get_inverter_info.return_value = inventory(11)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)
+    entry.add_to_hass(hass)
+    with patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    metadata = entry.runtime_data.coordinator
+    schedule_power = "number.battery_schedule_input_power"
+    at_setup = battery_entity_ids()
+    assert {schedule_power, "select.battery_work_mode"} <= at_setup
+    assert len(at_setup) > len([entity_id for entity_id in at_setup if hass.states.get(entity_id)])
+    assert not await delete(battery_device())
+
+    # Replies that do not flag the inverter as storage change nothing, however many there are.
+    api.get_inverter_info.return_value = inventory(None)
+    for _ in range(4):
+        await refresh()
+        assert battery_entity_ids() == at_setup
+        assert hass.states.get(schedule_power).state == "1000"
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": schedule_power, "value": 500}, blocking=True
     )
-    assert await integration.async_remove_config_entry_device(
-        SimpleNamespace(), entry, _device("stale", (DOMAIN, "OLD-INV"))
+    api.set_schedule_pin.assert_awaited_once_with(500)
+
+    # Only the battery is no longer listed, so only the battery can be deleted.
+    inverter = device_registry.async_get_device_by_identifier((DOMAIN, "INV-1"), entry.entry_id)
+    assert not await delete(inverter)
+    assert await delete(battery_device())
+    assert battery_device() is None
+    assert hass.states.get(schedule_power) is None
+    await refresh()
+    assert battery_device() is None
+    assert "Unexpected error" not in caplog.text
+
+    # When the battery is listed again it is added back, disabled entities included.
+    api.get_inverter_info.return_value = inventory(11)
+    await refresh()
+    assert battery_entity_ids() == at_setup
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": schedule_power, "value": 600}, blocking=True
     )
-    assert not await integration.async_remove_config_entry_device(
-        SimpleNamespace(), entry, _device("unrelated", ("other", "device"))
-    )
+    api.set_schedule_pin.assert_awaited_with(600)
+    assert "does not generate unique IDs" not in caplog.text
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_battery_left_out_at_startup_keeps_its_device_and_returns(
+    hass, enable_custom_integrations
+) -> None:
+    """A reply that drops the battery right after a restart leaves its device and entities alone."""
+    api = _hybrid_system_api()
+    registry = er.async_get(hass)
+
+    def inventory(mty: int | None) -> GetInverterInfoResponse:
+        return GetInverterInfoResponse(inv=[GetInverterInfoItemResponse(isn="INV-1", mty=mty, model="SH")])
+
+    def battery_entities() -> dict[str, str]:
+        device = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, "battery_INV-1"), entry.entry_id)
+        assert device is not None
+        return {
+            item.entity_id: item.unique_id
+            for item in er.async_entries_for_device(registry, device.id, include_disabled_entities=True)
+        }
+
+    api.get_inverter_info.return_value = inventory(11)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)
+    entry.add_to_hass(hass)
+    schedule_power = "number.battery_schedule_input_power"
+    with patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        at_setup = battery_entities()
+
+        api.get_inverter_info.return_value = inventory(None)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    # Nothing lists the battery in this session, so its entities exist but are not provided.
+    assert battery_entities() == at_setup
+    assert hass.states.get(schedule_power).state == "unavailable"
+
+    api.get_inverter_info.return_value = inventory(11)
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert battery_entities() == at_setup
+    assert hass.states.get(schedule_power).state == "1000"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 @pytest.mark.asyncio
-async def test_async_setup_registers_services() -> None:
-    """Integration setup registers services without touching hass.data."""
-    hass = SimpleNamespace()
-    with patch.object(integration, "async_setup_services", Mock()) as setup_services:
-        assert await integration.async_setup(hass, {}) is True
+async def test_controls_of_a_replaced_inverter_do_not_reach_its_replacement(
+    hass, enable_custom_integrations
+) -> None:
+    """The old devices stay until they are deleted, but their gateway-wide controls are refused."""
+    api = _hybrid_system_api()
+    api.modbus_read_holding_registers = AsyncMock(return_value=[1, 0, 1, 50])
+    api.modbus_write_single_holding_register = AsyncMock()
+    entity_registry = er.async_get(hass)
 
-    setup_services.assert_called_once_with(hass)
+    def inventory(serial: str, rate: int) -> GetInverterInfoResponse:
+        item = GetInverterInfoItemResponse(isn=serial, mty=11, model="SH", rate=rate)
+        return GetInverterInfoResponse(inv=[item])
+
+    def entity_id(platform: str, unique_id: str) -> str:
+        found = entity_registry.async_get_entity_id(platform, DOMAIN, unique_id)
+        assert found is not None
+        return found
+
+    api.get_inverter_info.return_value = inventory("OLD", 10000)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)
+    entry.add_to_hass(hass)
+    with patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    old_power = entity_id("switch", "solplanet_OLD_inverter_power")
+    old_schedule_power = entity_id("number", "solplanet_battery_OLD_Pin")
+    assert hass.states.get(old_schedule_power).attributes["max"] == 10000
+
+    # A smaller inverter replaces the old one. Nothing is removed.
+    api.get_inverter_info.return_value = inventory("NEW", 5000)
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    new_power = entity_id("switch", "solplanet_NEW_inverter_power")
+    new_schedule_power = entity_id("number", "solplanet_battery_NEW_Pin")
+    assert hass.states.get(old_power).state == "on"
+
+    for domain, service, data in (
+        ("switch", "turn_off", {"entity_id": old_power}),
+        ("number", "set_value", {"entity_id": old_schedule_power, "value": 2000}),
+    ):
+        with pytest.raises(ServiceValidationError) as exc_info:
+            await hass.services.async_call(domain, service, data, blocking=True)
+        assert exc_info.value.translation_key == "device_not_reported"
+        assert exc_info.value.translation_placeholders == {"serial": "OLD"}
+    api.modbus_write_single_holding_register.assert_not_awaited()
+    api.set_schedule_pin.assert_not_awaited()
+
+    # The replacement is controlled through its own entities, within its own rating.
+    assert hass.states.get(new_schedule_power).attributes["max"] == 5000
+    await hass.services.async_call("switch", "turn_off", {"entity_id": new_power}, blocking=True)
+    api.modbus_write_single_holding_register.assert_awaited_once()
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": new_schedule_power, "value": 2000}, blocking=True
+    )
+    api.set_schedule_pin.assert_awaited_once_with(2000)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_manual_device_removal_requires_a_device_the_inventory_does_not_list() -> None:
+    """The delete button is allowed only for Solplanet devices the gateway no longer lists."""
+    runtime = SolplanetRuntimeData(SimpleNamespace())
+    runtime.data[INVERTER_IDENTIFIER] = {"INV-1": {}, "INV-2": {}}
+    runtime.data[BATTERY_IDENTIFIER] = {"INV-1": {}, "INV-2": {}}
+    runtime.unlisted_device_ids[BATTERY_IDENTIFIER] = {"INV-2"}
+    for key in (
+        ("sensor", BATTERY_IDENTIFIER, "INV-1"),
+        ("sensor", BATTERY_IDENTIFIER, "INV-2"),
+        ("number", BATTERY_IDENTIFIER, "INV-2"),
+        ("sensor", INVERTER_IDENTIFIER, "INV-2"),
+    ):
+        runtime.known_entity_ids[key].add("unique-id")
+    entry = SimpleNamespace(runtime_data=runtime)
+
+    async def allowed(*identifiers: tuple[str, str]) -> bool:
+        return await integration.async_remove_config_entry_device(
+            SimpleNamespace(), entry, _device("device", *identifiers)
+        )
+
+    assert not await allowed((DOMAIN, "INV-1"))
+    assert not await allowed((DOMAIN, "battery_INV-1"))
+    assert not await allowed(("other", "device"))
+    # A device that also carries a listed identity stays, and nothing of it is forgotten.
+    assert not await allowed((DOMAIN, "battery_INV-2"), (DOMAIN, "INV-2"))
+    assert len(runtime.known_entity_ids) == 4
+
+    # Devices the cache has never held: left over from an earlier session.
+    assert await allowed((DOMAIN, "OLD-INV"))
+    assert await allowed((DOMAIN, "dongle_OLD-DG"))
+    assert await allowed((DOMAIN, "meter_OLD-METER_sub1"))
+
+    # A kept device is dropped from the cache, so it stops being polled and can be added again.
+    assert await allowed((DOMAIN, "battery_INV-2"))
+    assert set(runtime.data[BATTERY_IDENTIFIER]) == {"INV-1"}
+    assert runtime.unlisted_device_ids[BATTERY_IDENTIFIER] == set()
+    assert set(runtime.known_entity_ids) == {
+        ("sensor", BATTERY_IDENTIFIER, "INV-1"),
+        ("sensor", INVERTER_IDENTIFIER, "INV-2"),
+    }
+    assert set(runtime.data[INVERTER_IDENTIFIER]) == {"INV-1", "INV-2"}
+
+
+@pytest.mark.asyncio
+async def test_manual_device_removal_waits_for_a_refresh_in_progress() -> None:
+    """A refresh that lists the device again while the delete waits keeps the device."""
+    runtime = SolplanetRuntimeData(SimpleNamespace())
+    runtime.data[BATTERY_IDENTIFIER] = {"INV-1": {}}
+    runtime.unlisted_device_ids[BATTERY_IDENTIFIER] = {"INV-1"}
+    entry = SimpleNamespace(runtime_data=runtime)
+
+    async with runtime.coordinator_lock:
+        removal = asyncio.create_task(
+            integration.async_remove_config_entry_device(
+                SimpleNamespace(), entry, _device("battery", (DOMAIN, "battery_INV-1"))
+            )
+        )
+        await asyncio.sleep(0)
+        assert not removal.done()
+        runtime.unlisted_device_ids[BATTERY_IDENTIFIER] = set()
+
+    assert not await removal
+    assert set(runtime.data[BATTERY_IDENTIFIER]) == {"INV-1"}
 
 
 @pytest.mark.asyncio
@@ -460,13 +705,17 @@ async def test_setup_entry_imports_real_platforms_and_builds_runtime() -> None:
     assert entry.runtime_data.metadata_coordinator is metadata
     entry.async_on_unload.assert_called_once_with("remove-listener")
     listener = metadata.async_add_listener.call_args.args[0]
-    assert registry.entries_for_config_entry.call_count == 1
+    # Devices are registered again after a refresh, but only after one that succeeded.
+    entry.runtime_data.data[INVERTER_IDENTIFIER]["INV-1"] = {
+        "info": SimpleNamespace(isn="INV-1", model="ASW5000", msw="M1", ssw="S1", tsw="T1")
+    }
+    registry.async_get_or_create.assert_not_called()
     metadata.last_update_success = False
     listener()
-    assert registry.entries_for_config_entry.call_count == 1
+    registry.async_get_or_create.assert_not_called()
     metadata.last_update_success = True
     listener()
-    assert registry.entries_for_config_entry.call_count == 2
+    registry.async_get_or_create.assert_called_once()
     hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
         entry,
         integration.PLATFORMS,

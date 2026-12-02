@@ -89,7 +89,9 @@ Available actions are:
 
 For **Set Battery Configuration**, target the battery's **Work mode** entity. For schedule actions, target the battery's **Schedule Configured** entity. For every power-limit action, select the **main meter device** in the **Meter device** field. These actions reject sub-meters because the power limit applies to the whole system. **Configure power limit control (404 compatibility)** is a separate Home Assistant action; run it only when the standard **Limit power** action fails with HTTP 404.
 
-When you select several targets, the action checks that every target belongs to a loaded Solplanet entry and is in its inventory before writing to any gateway. Writes to different gateways are separate: if a later gateway rejects a write or goes offline, earlier writes are not rolled back.
+When you select several targets, the action checks every target before writing to any gateway. Each must belong to a loaded Solplanet entry, and for schedule and power-limit actions the dongle must still report its inverter or meter. A schedule action is sent once per gateway, and it is refused if any battery you selected on that gateway is no longer reported.
+
+That check covers what is out of date when the action starts. Writes to different gateways are separate: if a later gateway rejects its write, goes offline, or stops reporting the device while the action runs, earlier writes are not rolled back.
 
 See [Battery Modes and Schedules](Battery-Modes-and-Schedules) and [Power Limit Control](Power-Limit-Control) before using these actions in an automation.
 

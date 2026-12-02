@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from homeassistant.helpers import entity_registry as er
 
@@ -15,6 +16,7 @@ from custom_components.solplanet.const import (
     INVERTER_IDENTIFIER,
     METER_IDENTIFIER,
 )
+from custom_components.solplanet.coordinator import SolplanetRuntimeData
 
 
 def integration_data(*, led_battery: bool = True) -> dict[str, dict]:
@@ -152,9 +154,18 @@ class FakeHass:
 class FakeCoordinator:
     """Coordinator-shaped object used by platform and entity tests."""
 
+    # The fake is its own runtime, so it shares the real inventory bookkeeping.
+    is_listed = SolplanetRuntimeData.is_listed
+    forget_device = SolplanetRuntimeData.forget_device
+
     def __init__(self, data: dict[str, dict] | None = None) -> None:
         self.data = data or integration_data()
         self.runtime = self
+        self.coordinator = self
+        self.known_entity_ids = defaultdict(set)
+        self.unlisted_device_ids: dict[str, set[str]] = {}
+        self.app_main_meter_id: str | None = None
+        self.async_request_recovery_refresh = Mock()
         self.last_update_success = True
         self.failed_device_ids: set[str] = set()
         self.listeners: list = []

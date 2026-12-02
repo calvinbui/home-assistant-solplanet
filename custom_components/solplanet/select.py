@@ -129,6 +129,11 @@ def create_battery_entities_description(
             "hex": color.get("hex") if color is not None else None,
         }
 
+    def _get_work_mode_options() -> list[SolplanetSelectOption]:
+        # A battery that has left the inventory has no entry; its entity is unavailable by then.
+        work_modes = coordinator.data[BATTERY_IDENTIFIER].get(isn, {}).get("work_modes", {})
+        return [SolplanetSelectOption(label=x.name, value=x) for x in work_modes.get("all", [])]
+
     battery_info = coordinator.data[BATTERY_IDENTIFIER][isn].get("info")
     has_led = (
         (battery_info.muf, battery_info.mod) in BATTERY_MODELS_WITH_LED
@@ -145,10 +150,7 @@ def create_battery_entities_description(
             data_field_device_type=BATTERY_IDENTIFIER,
             data_field_data_type="work_modes",
             data_field_path=["selected", "name"],
-            get_options=lambda: [
-                SolplanetSelectOption(label=x.name, value=x)
-                for x in coordinator.data[BATTERY_IDENTIFIER][isn]["work_modes"]["all"]
-            ],
+            get_options=_get_work_mode_options,
             callback=lambda option: coordinator.set_battery_config(isn, mode=option.value),
         ),
     ]
@@ -164,7 +166,7 @@ def create_battery_entities_description(
             data_field_path=["led_color_index"],
             # Entity expects a string option; we store int in value and use label for display.
             get_options=_get_led_color_options,
-            callback=lambda option: coordinator.set_battery_led_color_index(int(option.value)),
+            callback=lambda option: coordinator.set_battery_led_color_index(int(option.value), sn=isn),
             data_field_value_mapper=lambda v: _format_led_color_label(int(v)) if v is not None else None,
             attributes_fn=_get_led_color_attributes,
         )
@@ -182,11 +184,10 @@ async def async_setup_entry(
     """Set up select entities for Solplanet from a config entry."""
     coordinator = entry.runtime_data.coordinator
 
-    known_unique_ids: set[str] = set()
-
     def _create_selects(device_ids: set[str]) -> list[SolplanetSelect]:
         new_selects: list[SolplanetSelect] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["select", BATTERY_IDENTIFIER, device_id]
             for description in create_battery_entities_description(coordinator, device_id):
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids:

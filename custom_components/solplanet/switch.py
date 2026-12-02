@@ -64,7 +64,7 @@ class SolplanetSwitch(SolplanetEntity, SwitchEntity):
     async def _call_coordinator(self, on: bool) -> None:
         """Call the coordinator setter for this switch."""
         method = getattr(self.coordinator, self.entity_description.coordinator_method)
-        await method(on)
+        await method(on, sn=self._isn)
 
 
 def create_inverter_switches(isn: str) -> list[SolplanetSwitchEntityDescription]:
@@ -121,16 +121,12 @@ async def async_setup_entry(
         INVERTER_IDENTIFIER: create_inverter_switches,
         BATTERY_IDENTIFIER: create_battery_switches,
     }
-    known_device_ids = {
-        device_type: set(coordinator.data[device_type]) for device_type in description_factories
-    }
-
-    known_unique_ids: set[str] = set()
 
     def _create_switches(device_type: str, device_ids: set[str]) -> list[SolplanetSwitch]:
         factory = description_factories[device_type]
         switches: list[SolplanetSwitch] = []
         for device_id in device_ids:
+            known_unique_ids = coordinator.runtime.known_entity_ids["switch", device_type, device_id]
             for description in factory(device_id):
                 unique_id = get_entity_unique_id(description, device_id)
                 if unique_id in known_unique_ids or not should_create_entity(
@@ -152,19 +148,15 @@ async def async_setup_entry(
         """Add switches for devices found after setup."""
         if config_entry_id != entry.entry_id or device_type not in description_factories:
             return
-        new_device_ids = device_ids - known_device_ids[device_type]
-        if not new_device_ids:
-            return
-        known_device_ids[device_type].update(new_device_ids)
-        async_add_entities(_create_switches(device_type, new_device_ids))
+        async_add_entities(_create_switches(device_type, device_ids))
 
     @callback
     def _async_add_supported_switches() -> None:
         """Add switches whose settings the dongle returned after setup."""
         new_switches = [
             switch
-            for device_type, device_ids in known_device_ids.items()
-            for switch in _create_switches(device_type, device_ids)
+            for device_type in description_factories
+            for switch in _create_switches(device_type, set(coordinator.data[device_type]))
         ]
         if new_switches:
             async_add_entities(new_switches)
@@ -173,6 +165,6 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(_async_add_supported_switches))
     async_add_entities(
         switch
-        for device_type, device_ids in known_device_ids.items()
-        for switch in _create_switches(device_type, device_ids)
+        for device_type in description_factories
+        for switch in _create_switches(device_type, set(coordinator.data[device_type]))
     )
