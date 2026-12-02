@@ -164,6 +164,7 @@ class FakeCoordinator:
         self.coordinator = self
         self.known_entity_ids = defaultdict(set)
         self.unlisted_device_ids: dict[str, set[str]] = {}
+        self.app_main_meter_id: str | None = None
         self.async_request_recovery_refresh = Mock()
         self.last_update_success = True
         self.failed_device_ids: set[str] = set()

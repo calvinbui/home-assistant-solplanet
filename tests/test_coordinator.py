@@ -1753,12 +1753,13 @@ async def test_meter_metadata_prefers_app_inventory_and_falls_back() -> None:
         patch.object(
             coordinator,
             "_async_get_app_meter_inventory",
-            AsyncMock(return_value=app_meters),
+            AsyncMock(return_value=(app_meters, "meter")),
         ),
         patch.object(coordinator, "_async_update_legacy_meter_metadata", AsyncMock()) as legacy,
     ):
         await coordinator._async_update_meter_metadata([])
     assert runtime.data[METER_IDENTIFIER] == app_meters
+    assert runtime.app_main_meter_id == "meter"
     legacy.assert_not_awaited()
 
     # Without an app inventory, the legacy one is only read when no app-protocol meter is known.
@@ -1796,15 +1797,18 @@ async def test_app_meter_inventory_success_and_failures() -> None:
         {"status": 200, "payload": {"enabled": 1}},
     ]
     result = await coordinator._async_get_app_meter_inventory(previous)
-    assert result == {
-        "main": {
-            "app_data": {"pac": 1},
-            "app_info": {"sn": "main", "equipModel": 1},
-            "app_role": "main",
-            "meter_req": {"enabled": 1},
+    assert result == (
+        {
+            "main": {
+                "app_data": {"pac": 1},
+                "app_info": {"sn": "main", "equipModel": 1},
+                "app_role": "main",
+                "meter_req": {"enabled": 1},
+            },
+            "addr_2": {"app_info": {"address": 2}, "app_role": "sub"},
         },
-        "addr_2": {"app_info": {"address": 2}, "app_role": "sub"},
-    }
+        "main",
+    )
 
     api.client.post.reset_mock(side_effect=True)
     api.client.post.side_effect = RuntimeError("offline")
@@ -1838,7 +1842,10 @@ async def test_app_meter_configuration_failure_is_nonfatal() -> None:
         RuntimeError("unsupported"),
     ]
     result = await coordinator._async_get_app_meter_inventory({})
-    assert result == {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}}
+    assert result == (
+        {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}},
+        "addr_7",
+    )
 
     api.client.post.side_effect = [
         {
@@ -1848,7 +1855,10 @@ async def test_app_meter_configuration_failure_is_nonfatal() -> None:
         {"status": 500},
     ]
     result = await coordinator._async_get_app_meter_inventory({})
-    assert result == {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}}
+    assert result == (
+        {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}},
+        "addr_7",
+    )
 
 
 @pytest.mark.asyncio
@@ -2165,7 +2175,7 @@ async def test_app_inventory_that_lists_no_meters_stops_reading_and_writing_the_
 @pytest.mark.asyncio
 async def test_each_app_meter_list_only_speaks_for_its_own_role() -> None:
     """A missing or malformed list is no evidence that its meters are gone."""
-    _api_double, runtime, _metadata, _live, read, _poll = _app_meter_coordinators()
+    _api_double, runtime, _metadata, _live, read, poll = _app_meter_coordinators()
     await read({"mainMeter": [{"sn": "main"}], "subMeter": [{"sn": "sub"}]})
 
     def unlisted() -> set[str]:
@@ -2187,6 +2197,83 @@ async def test_each_app_meter_list_only_speaks_for_its_own_role() -> None:
     await read({"mainMeter": [{"sn": "main"}]})
     assert unlisted() == {"sub"}
     assert runtime.data[METER_IDENTIFIER]["sub"]["app_role"] == "sub"
+
+    # A reply that says nothing about main meters leaves the main meter in its place.
+    await read({"subMeter": [{"sn": "sub"}]})
+    assert unlisted() == set()
+    assert runtime.app_main_meter_id == "main"
+    await poll({"power": 300})
+    assert runtime.data[METER_IDENTIFIER]["main"]["app_data"] == {"power": 300}
+
+    # Unless that reply names it as a sub-meter.
+    await read({"subMeter": [{"sn": "sub"}, {"sn": "main"}]}, meter_settings=False)
+    assert runtime.app_main_meter_id is None
+    await poll(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record",
+    [{}, {"sn": ""}, {"sn": None, "address": None}, {"address": True}, {"address": ""}, "invalid"],
+    ids=["empty", "blank-serial", "null-identity", "boolean-address", "blank-address", "not-a-record"],
+)
+async def test_meter_record_without_an_identity_is_neither_a_meter_nor_evidence(record: object) -> None:
+    """It must not become a device that takes the reading and accepts a power-limit write."""
+    _api_double, runtime, metadata, _live, read, poll = _app_meter_coordinators()
+    await read({"mainMeter": [{"sn": "a"}]})
+    metadata._device_went_missing = False
+
+    await read({"mainMeter": [record]}, meter_settings=False)
+
+    assert set(runtime.data[METER_IDENTIFIER]) == {"a"}
+    assert runtime.is_listed(METER_IDENTIFIER, "a")
+    assert not metadata._device_went_missing
+    assert runtime.app_main_meter_id == "a"
+    await poll({"power": 300})
+    assert runtime.data[METER_IDENTIFIER]["a"]["app_data"] == {"power": 300}
+    validate_meter_write_target(runtime, "a")
+
+    # With a readable sub-meter beside it, the reply is an inventory, but not of main meters.
+    await read({"mainMeter": [record], "subMeter": [{"address": "2"}]})
+    assert set(runtime.data[METER_IDENTIFIER]) == {"addr_2", "a"}
+    assert runtime.app_main_meter_id == "a"
+    assert not runtime.unlisted_device_ids[METER_IDENTIFIER]
+
+
+@pytest.mark.asyncio
+async def test_main_meter_kept_beside_its_replacement_gets_no_reading_and_accepts_no_write() -> None:
+    """One serial owns the gateway's settings, readings and writes: the main meter the reply names."""
+    api, runtime, _metadata, live, read, poll = _app_meter_coordinators()
+    await read({"mainMeter": [{"sn": "a"}]})
+    await poll({"power": 300})
+
+    # The list cannot be read in full, so the old main meter stays listed beside the new one.
+    await read({"mainMeter": [{"sn": "b"}, "invalid"]})
+    meters = runtime.data[METER_IDENTIFIER]
+    assert list(meters) == ["b", "a"]
+    assert runtime.is_listed(METER_IDENTIFIER, "a")
+    assert runtime.app_main_meter_id == "b"
+    assert meters["b"]["meter_req"] == {"regulate": 10}
+    assert "app_data" not in meters["a"]
+    assert "meter_req" not in meters["a"]
+
+    await poll({"power": 500})
+    assert meters["b"]["app_data"] == {"power": 500}
+    assert "app_data" not in meters["a"]
+
+    api.client.post.reset_mock(side_effect=True)
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await live.set_meter_power_limit({"target": 500}, sn="a")
+    _assert_translated_exception(exc_info.value, "invalid_action_target", {"target": "a"})
+    api.client.post.assert_not_awaited()
+
+    api.client.post.side_effect = [{"status": 200}]
+    live.hass.async_create_task = lambda coro: coro.close()
+    runtime.metadata_coordinator.async_request_refresh = AsyncMock()
+    await live.set_meter_power_limit({"target": 500}, sn="b")
+    api.client.post.assert_awaited_once_with(
+        "setting.cgi", {"cmd": "set_meter_req", "payload": {"target": 500}}
+    )
 
 
 @pytest.mark.asyncio
@@ -2285,6 +2372,7 @@ async def test_meter_live_polling_paths() -> None:
         "sub": {"app_info": {}, "app_role": "sub"},
         "main": {"app_info": {}, "app_role": "main", "app_data": None},
     }
+    runtime.app_main_meter_id = "main"
     api.client.post.return_value = {"status": 200, "payload": {"pac": 12}}
     await coordinator._async_update_runtime_data()
     assert runtime.data[METER_IDENTIFIER]["main"]["app_data"] == {"pac": 12}

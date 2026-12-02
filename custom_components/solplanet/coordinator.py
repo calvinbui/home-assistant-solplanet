@@ -66,8 +66,7 @@ FAILED_UPDATE_INTERVAL = timedelta(minutes=10)
 RECOVERY_REFRESH_COOLDOWN = FAILED_UPDATE_INTERVAL
 MAX_FAILED_UPDATES = 3
 
-# Which list of the app meter inventory named a meter. Only the main meter has live readings
-# and power-limit settings; cached fields must not decide that, because they outlive a role.
+# Which list of the app meter inventory named a meter. Each list only speaks for its own role.
 APP_METER_ROLE = "app_role"
 APP_METER_MAIN = "main"
 APP_METER_SUB = "sub"
@@ -100,6 +99,9 @@ class SolplanetRuntimeData:
     )
     # Known devices that the latest inventory of their type left out. They keep their entry.
     unlisted_device_ids: dict[str, set[str]] = field(default_factory=dict, init=False)
+    # The one app-protocol meter the gateway's live reading, power-limit settings and
+    # power-limit commands belong to. Cached fields must not decide this: they outlive it.
+    app_main_meter_id: str | None = field(default=None, init=False)
     coordinator_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     metadata_coordinator: SolplanetMetadataUpdateCoordinator | None = field(default=None, init=False)
     inverter_coordinator: SolplanetDataUpdateCoordinator | None = field(default=None, init=False)
@@ -204,7 +206,7 @@ def validate_meter_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
     meter = runtime.data[METER_IDENTIFIER].get(sn)
     if meter is None or not runtime.is_listed(METER_IDENTIFIER, sn):
         _refuse_unreported_device(runtime, sn)
-    if meter.get("is_submeter") or ("app_info" in meter and meter.get(APP_METER_ROLE) != APP_METER_MAIN):
+    if meter.get("is_submeter") or ("app_info" in meter and sn != runtime.app_main_meter_id):
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="invalid_action_target",
@@ -777,6 +779,19 @@ def _legacy_meter_payload_looks_valid(meter_data: object) -> bool:
     )
 
 
+def _app_meter_id(meter: object) -> str | None:
+    """Return the ID of an app-protocol meter record, or None when it cannot be identified."""
+    if not isinstance(meter, dict):
+        return None
+    serial = meter.get("sn")
+    if isinstance(serial, str) and serial:
+        return serial
+    address = meter.get("address")
+    if (isinstance(address, int) and not isinstance(address, bool)) or (isinstance(address, str) and address):
+        return f"addr_{address}"
+    return None
+
+
 def _is_enabled(value: object) -> bool:
     """Return whether a firmware enable flag is set, accepting numeric strings."""
     if isinstance(value, int):
@@ -1093,12 +1108,12 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         previous = self.runtime.data[METER_IDENTIFIER]
 
         if self.api.version == "v2":
-            app_meters = await self._async_get_app_meter_inventory(previous)
+            inventory = await self._async_get_app_meter_inventory(previous)
             app_meter_known = any("app_info" in entry for entry in previous.values())
-            if app_meters or (app_meters is not None and app_meter_known):
+            if inventory is not None and (inventory[0] or app_meter_known):
                 # An inventory that lists no meters is still an inventory: the known ones it
                 # leaves out are kept, but they are no longer listed.
-                self.runtime.data[METER_IDENTIFIER] = app_meters
+                self.runtime.data[METER_IDENTIFIER], self.runtime.app_main_meter_id = inventory
                 return
             if app_meter_known:
                 # The legacy endpoint describes the same hardware through another protocol.
@@ -1110,13 +1125,19 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
     async def _async_get_app_meter_inventory(
         self, previous: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]] | None:
-        """Return the app-protocol meters the gateway lists, or None when the reply says nothing.
+    ) -> tuple[dict[str, dict[str, Any]], str | None] | None:
+        """Return the app-protocol meters the gateway lists and which one is its main meter.
+
+        None means the reply says nothing about the meters.
 
         The reply names main meters and sub-meters in separate lists, and each list is only
         evidence for its own role. An empty `mainMeter` list means no main meter is listed; a
-        missing or malformed one means nothing, so the known meters of that role stay listed.
-        A reply without either list is no inventory at all.
+        missing list, or one with a record that cannot be identified, means nothing, so the
+        known meters of that role stay listed. A reply without either list is no inventory.
+
+        The gateway's live reading, its power-limit settings and its power-limit commands all
+        belong to one meter: the first main meter the reply names. A meter that is merely kept
+        listed because its list was unusable does not take that place.
         """
         try:
             response = await self.api.client.post(
@@ -1135,25 +1156,28 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         updated: dict[str, dict[str, Any]] = {}
         complete_roles: set[str] = set()
+        main_id: str | None = None
         for role, key in ((APP_METER_MAIN, "mainMeter"), (APP_METER_SUB, "subMeter")):
             records = payload.get(key)
             if not isinstance(records, list):
                 continue
-            meters = [meter for meter in records if isinstance(meter, dict)]
-            if len(meters) == len(records):
-                complete_roles.add(role)
-            for meter in meters:
-                meter_id = meter.get("sn") or f"addr_{meter.get('address')}"
+            complete = True
+            for meter in records:
+                meter_id = _app_meter_id(meter)
+                if meter_id is None:
+                    # Not a device, and its list is no longer proof that another meter is gone.
+                    complete = False
+                    continue
                 if meter_id in updated:
                     continue
                 entry = dict(previous.get(meter_id, {}))
                 entry["app_info"] = meter
                 entry[APP_METER_ROLE] = role
-                if role != APP_METER_MAIN:
-                    # The gateway's live reading and settings belong to the main meter.
-                    entry.pop("app_data", None)
-                    entry.pop("meter_req", None)
                 updated[meter_id] = entry
+                if role == APP_METER_MAIN and main_id is None:
+                    main_id = meter_id
+            if complete:
+                complete_roles.add(role)
         if not updated and not complete_roles:
             return None
 
@@ -1164,25 +1188,37 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
                 and entry.get(APP_METER_ROLE) not in complete_roles
                 and self.runtime.is_listed(METER_IDENTIFIER, meter_id)
             ):
-                # Its list was missing or malformed, which is no evidence that it is gone.
+                # Its list was missing or unusable, which is no evidence that it is gone.
                 updated[meter_id] = entry
 
-        target_id = next(
-            (meter_id for meter_id, entry in updated.items() if entry[APP_METER_ROLE] == APP_METER_MAIN),
-            None,
-        )
-        if target_id is None:
-            return updated
-        updated[target_id].setdefault("app_data", None)
+        kept_main_id = self.runtime.app_main_meter_id
+        if (
+            main_id is None
+            and APP_METER_MAIN not in complete_roles
+            and kept_main_id in updated
+            and updated[kept_main_id][APP_METER_ROLE] == APP_METER_MAIN
+        ):
+            # The reply named no main meter and did not say there is none.
+            main_id = kept_main_id
+
+        for meter_id, entry in updated.items():
+            if meter_id != main_id:
+                # The reading and settings cached here now belong to another meter, or to none.
+                updated[meter_id] = {
+                    key: value for key, value in entry.items() if key not in ("app_data", "meter_req")
+                }
+        if main_id is None:
+            return updated, None
+        updated[main_id].setdefault("app_data", None)
 
         try:
             response = await self.api.client.post("getting.cgi", {"cmd": "get_meter_req"})
             if isinstance(response, dict) and response.get("status") == 200:
-                updated[target_id]["meter_req"] = response.get("payload") or {}
+                updated[main_id]["meter_req"] = response.get("payload") or {}
         except Exception as err:
             _LOGGER.debug("Failed fetching meter configuration: %s", err, exc_info=True)
 
-        return updated
+        return updated, main_id
 
     async def _async_update_legacy_meter_metadata(
         self,
@@ -1468,14 +1504,9 @@ class SolplanetMeterUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
         if app_meter_ids:
             # The reading is the main meter's. Without a listed main meter it belongs to none.
-            target_id = next(
-                (
-                    meter_id
-                    for meter_id in app_meter_ids
-                    if entries[meter_id].get(APP_METER_ROLE) == APP_METER_MAIN
-                ),
-                None,
-            )
+            target_id = self.runtime.app_main_meter_id
+            if target_id not in entries:
+                target_id = None
             if target_id is not None:
                 response = await self.api.client.post("getting.cgi", {"cmd": "get_meter_data_req"})
                 if not isinstance(response, dict) or response.get("status") != 200:
