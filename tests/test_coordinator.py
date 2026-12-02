@@ -177,7 +177,10 @@ async def test_single_device_failure_is_logged_once_and_once_on_recovery(caplog)
             if record.levelno == logging.INFO and record.name == "custom_components.solplanet.coordinator"
         ]
 
-    with caplog.at_level(logging.INFO, logger="custom_components.solplanet.coordinator"):
+    with (
+        caplog.at_level(logging.INFO, logger="custom_components.solplanet.coordinator"),
+        patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock,
+    ):
         await coordinator.async_refresh()
         assert device_messages() == ["Solplanet inverter inv-2 is unavailable: offline"]
 
@@ -195,6 +198,9 @@ async def test_single_device_failure_is_logged_once_and_once_on_recovery(caplog)
         assert [message for message in device_messages() if "inv-1" in message] == []
         assert sum("is unavailable" in message for message in device_messages()) == 1
 
+        # That was its third failed update beside a peer that answered, so it is asked
+        # again once the retry interval has passed.
+        clock.return_value += FAILED_UPDATE_INTERVAL.total_seconds()
         await coordinator.async_refresh()
         assert coordinator.failed_device_ids == set()
         assert device_messages()[-1] == "Solplanet inverter inv-2 is available again"
@@ -208,6 +214,219 @@ async def test_single_device_failure_is_logged_once_and_once_on_recovery(caplog)
         del runtime.data[INVERTER_IDENTIFIER]["inv-2"]
         await coordinator.async_refresh()
         assert sum("is available again" in message for message in device_messages()) == 1
+
+
+class _ScriptedDevices:
+    """Answer live requests per serial and record which serials each update asked."""
+
+    def __init__(self, **answers: object) -> None:
+        self.answers = answers
+        self.asked: list[str] = []
+
+    async def read(self, serial: str) -> object:
+        self.asked.append(serial)
+        answer = self.answers[serial]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _scripted_poller(coordinator_class, device_type: str, devices: _ScriptedDevices):
+    """Return a live poller for the scripted devices and a function that runs one update."""
+    api = SimpleNamespace(version="v2", get_inverter_data=devices.read, get_battery_data=devices.read)
+    runtime = SolplanetRuntimeData(api)
+    runtime.data[device_type] = {serial: {"data": None} for serial in devices.answers}
+    coordinator = coordinator_class(HomeAssistant("/tmp"), runtime, _entry(), timedelta(seconds=60))
+
+    async def update() -> list[str]:
+        devices.asked.clear()
+        await coordinator._async_update_runtime_data()
+        return list(devices.asked)
+
+    return runtime, coordinator, update
+
+
+def _device_messages(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO and record.name == "custom_components.solplanet.coordinator"
+    ]
+
+
+RETRY_INTERVAL = FAILED_UPDATE_INTERVAL.total_seconds()
+ZERO_FILLED_BATTERY = SimpleNamespace(cst=0, bst=0, vb=0, tb=0, soc=0, soh=0, cli=0, clo=0, pac=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coordinator_class", "device_type", "reading"),
+    [
+        (SolplanetInverterUpdateCoordinator, INVERTER_IDENTIFIER, {"pac": 1}),
+        (SolplanetBatteryUpdateCoordinator, BATTERY_IDENTIFIER, SimpleNamespace(soc=50)),
+    ],
+    ids=["inverter", "battery"],
+)
+async def test_device_that_keeps_failing_is_only_asked_again_every_ten_minutes(
+    coordinator_class, device_type: str, reading: object, caplog
+) -> None:
+    """A serial the gateway no longer knows must not be requested every minute."""
+    devices = _ScriptedDevices(good=reading, gone=RuntimeError("unknown serial"))
+    _runtime, coordinator, update = _scripted_poller(coordinator_class, device_type, devices)
+
+    with (
+        caplog.at_level(logging.INFO, logger="custom_components.solplanet.coordinator"),
+        patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock,
+    ):
+        for _ in range(3):
+            assert await update() == ["good", "gone"]
+            clock.return_value += 60
+
+        # Backed off: not asked, not counted, still unavailable.
+        for _ in range(2):
+            assert await update() == ["good"]
+            assert coordinator.failed_device_ids == {"gone"}
+            clock.return_value += 60
+
+        # Its one retry fails, so it waits again.
+        clock.return_value += RETRY_INTERVAL
+        assert await update() == ["good", "gone"]
+        clock.return_value += 60
+        assert await update() == ["good"]
+
+        # The next retry answers, and it is back to every update.
+        devices.answers["gone"] = reading
+        clock.return_value += RETRY_INTERVAL
+        assert await update() == ["good", "gone"]
+        assert coordinator.failed_device_ids == set()
+        clock.return_value += 60
+        assert await update() == ["good", "gone"]
+
+    source = coordinator_class.__name__.removeprefix("Solplanet").removesuffix("UpdateCoordinator").lower()
+    assert _device_messages(caplog) == [
+        f"Solplanet {source} gone is unavailable: unknown serial",
+        f"Solplanet {source} gone is available again",
+    ]
+    assert coordinator._device_failure_counts == {}
+    assert coordinator._device_retry_after == {}
+
+
+@pytest.mark.asyncio
+async def test_backed_off_inverter_stays_unavailable_when_the_last_answering_one_fails() -> None:
+    """A skipped attempt is not a failure: the whole poller only counts what it asked."""
+    devices = _ScriptedDevices(good={"pac": 1}, gone=RuntimeError("unknown serial"))
+    _runtime, coordinator, update = _scripted_poller(
+        SolplanetInverterUpdateCoordinator, INVERTER_IDENTIFIER, devices
+    )
+    with patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0):
+        for _ in range(3):
+            await update()
+        assert coordinator._device_failure_counts == {"gone": 3}
+
+        devices.answers["good"] = RuntimeError("offline")
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+        assert devices.asked[-1:] == ["good"]
+        assert coordinator.failed_device_ids == {"good", "gone"}
+        assert coordinator._device_failure_counts == {"gone": 3}
+        assert coordinator._failed_update_count == 1
+
+        # When the other inverter answers again, the backed-off one is still left alone.
+        devices.answers["good"] = {"pac": 2}
+        assert await update() == ["good"]
+        assert coordinator.failed_device_ids == {"gone"}
+
+
+@pytest.mark.asyncio
+async def test_per_device_backoff_needs_another_device_to_ask() -> None:
+    """When every device fails, the update fails and the whole poller backs off as before."""
+    only = _ScriptedDevices(only=RuntimeError("offline"))
+    _runtime, coordinator, update = _scripted_poller(
+        SolplanetInverterUpdateCoordinator, INVERTER_IDENTIFIER, only
+    )
+    for _ in range(5):
+        with pytest.raises(RuntimeError, match="offline"):
+            await update()
+        assert only.asked == ["only"]
+    assert coordinator._device_retry_after == {}
+
+    # A backed-off inverter is asked again once its peer has left the inventory.
+    devices = _ScriptedDevices(good={"pac": 1}, gone=RuntimeError("unknown serial"))
+    runtime, coordinator, update = _scripted_poller(
+        SolplanetInverterUpdateCoordinator, INVERTER_IDENTIFIER, devices
+    )
+    with patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0):
+        for _ in range(3):
+            await update()
+        assert await update() == ["good"]
+        del runtime.data[INVERTER_IDENTIFIER]["good"]
+        with pytest.raises(RuntimeError, match="unknown serial"):
+            await update()
+        assert devices.asked == ["gone"]
+
+        # Nothing is remembered about a device that has left the inventory.
+        runtime.data[INVERTER_IDENTIFIER] = {"good": {"data": None}}
+        assert await update() == ["good"]
+        assert coordinator._device_failure_counts == {}
+        assert coordinator._device_retry_after == {}
+
+
+@pytest.mark.asyncio
+async def test_zero_filled_battery_reply_is_neither_a_failure_nor_a_recovery(caplog) -> None:
+    """A battery that was failing stays unavailable through it, and is not counted against."""
+    valid = SimpleNamespace(soc=50)
+    devices = _ScriptedDevices(good=valid, flaky=RuntimeError("timeout"))
+    _runtime, coordinator, update = _scripted_poller(
+        SolplanetBatteryUpdateCoordinator, BATTERY_IDENTIFIER, devices
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="custom_components.solplanet.coordinator"),
+        patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock,
+    ):
+        # Failure, then zeros, then valid data.
+        await update()
+        devices.answers["flaky"] = ZERO_FILLED_BATTERY
+        await update()
+        assert coordinator.failed_device_ids == {"flaky"}
+        assert coordinator._device_failure_counts == {"flaky": 1}
+        assert len(_device_messages(caplog)) == 1
+        devices.answers["flaky"] = valid
+        await update()
+        assert coordinator.failed_device_ids == set()
+        assert _device_messages(caplog) == [
+            "Solplanet battery flaky is unavailable: timeout",
+            "Solplanet battery flaky is available again",
+        ]
+
+        # A healthy battery that answers with zeros stays available.
+        devices.answers["good"] = ZERO_FILLED_BATTERY
+        await update()
+        assert coordinator.failed_device_ids == set()
+        devices.answers["good"] = valid
+
+        # Zeros between failures neither add to the three that back a battery off nor clear them.
+        for answer in (RuntimeError("timeout"), RuntimeError("timeout"), ZERO_FILLED_BATTERY):
+            devices.answers["flaky"] = answer
+            assert await update() == ["good", "flaky"]
+        devices.answers["flaky"] = RuntimeError("timeout")
+        assert await update() == ["good", "flaky"]
+        assert await update() == ["good"]
+
+        # The retry of a backed-off battery answers with zeros: still unavailable, and it waits again.
+        devices.answers["flaky"] = ZERO_FILLED_BATTERY
+        clock.return_value += RETRY_INTERVAL
+        assert await update() == ["good", "flaky"]
+        assert coordinator.failed_device_ids == {"flaky"}
+        clock.return_value += 60
+        assert await update() == ["good"]
+
+        devices.answers["flaky"] = valid
+        clock.return_value += RETRY_INTERVAL
+        assert await update() == ["good", "flaky"]
+        assert coordinator.failed_device_ids == set()
+    assert _device_messages(caplog)[-1] == "Solplanet battery flaky is available again"
+    assert sum("is unavailable" in message for message in _device_messages(caplog)) == 2
 
 
 @pytest.mark.asyncio
