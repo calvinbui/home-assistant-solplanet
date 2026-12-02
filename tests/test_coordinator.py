@@ -23,6 +23,7 @@ from custom_components.solplanet.client import (
     GetMeterDataResponse,
     InvalidBatterySocRangeError,
     ScheduleSlot,
+    SolplanetApiV2,
 )
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
@@ -92,7 +93,10 @@ def _base_coordinator(
         "test",
         timedelta(seconds=10),
     )
-    runtime.metadata_coordinator = SimpleNamespace(async_request_refresh=AsyncMock())
+    runtime.metadata_coordinator = SimpleNamespace(
+        async_request_refresh=AsyncMock(),
+        async_update_listeners=Mock(),
+    )
     return hass, api, runtime, coordinator
 
 
@@ -648,11 +652,23 @@ async def test_battery_api_writes_and_errors(
     arguments: tuple[object, ...],
     expected_arguments: tuple[object, ...],
 ) -> None:
-    """Battery setters delegate, refresh metadata, and normalize V1 errors."""
+    """Schedule power setters delegate, publish the read-back, and normalize V1 errors."""
     _, api, runtime, coordinator = _base_coordinator()
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {"schedule": {"Pin": 1000}}, "bat-2": {}}
+    raw = {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 2500, "Pout": 3000}
+    read_back = {"raw": raw, "slots": BatterySchedule.decode_schedule(raw), "Pin": 2500, "Pout": 3000}
+    api.get_schedule.return_value = read_back
+
     await getattr(coordinator, method_name)(*arguments)
+
     getattr(api, api_method).assert_awaited_once_with(*expected_arguments)
-    runtime.coordinator.async_request_refresh.assert_awaited_once()
+    # Only the schedule is read again, and every battery of the gateway shares it.
+    api.get_schedule.assert_awaited_once_with()
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is read_back
+    assert runtime.data[BATTERY_IDENTIFIER]["bat-2"]["schedule"] is read_back
+    runtime.coordinator.async_update_listeners.assert_called_once_with()
+    await asyncio.sleep(0)
+    runtime.coordinator.async_request_refresh.assert_not_awaited()
 
     getattr(api, api_method).side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:
@@ -670,6 +686,62 @@ async def test_battery_api_writes_and_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900},
+        {"Pin": 2500},
+        RuntimeError("offline"),
+    ],
+    ids=["read-back-shows-the-old-value", "only-written-field-present", "read-back-fails"],
+)
+async def test_schedule_write_without_a_usable_read_back_requests_a_metadata_refresh(
+    raw: dict | Exception,
+) -> None:
+    """The write still succeeds; the cache is left for a full refresh to bring up to date."""
+    _, api, runtime, coordinator = _base_coordinator()
+    cached = {"Pin": 1000}
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {"schedule": cached}}
+    api.client.get.side_effect = [raw]
+    api.get_schedule = SolplanetApiV2(api.client).get_schedule
+
+    await coordinator.set_battery_schedule_pin("bat", 2500)
+
+    api.set_schedule_pin.assert_awaited_once_with(2500)
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is cached
+    runtime.coordinator.async_update_listeners.assert_not_called()
+    await asyncio.sleep(0)
+    runtime.coordinator.async_request_refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_partial_schedule_read_back_and_fallback_preserve_last_complete_schedule() -> None:
+    hass, api, runtime, coordinator = _base_coordinator()
+    metadata = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    storage = GetInverterInfoItemResponse(isn="bat", mty=11)
+    api.get_battery_info.return_value = GetBatteryInfoResponse(type=1, mod_r=2)
+    raw = {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 1000, "Pout": 900}
+    raw["Mon"] = [ScheduleSlot(8, 0, 1, "charge").to_raw(), 0, 0, 0, 0, 0]
+    api.client.get.side_effect = [raw, {"Pin": 2500}, {"Pin": 2500}, {**raw, "Pin": 2500}]
+    api.get_schedule = SolplanetApiV2(api.client).get_schedule
+    await metadata._async_update_battery_metadata([storage])
+    cached = runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"]
+    assert cached["raw"] == raw
+
+    async def fallback():
+        await metadata._async_update_battery_metadata([storage])
+
+    runtime.coordinator.async_request_refresh.side_effect = fallback
+    await coordinator.set_battery_schedule_pin("bat", 2500)
+    await hass.async_block_till_done()
+    runtime.coordinator.async_request_refresh.assert_awaited_once()
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is cached
+
+    await metadata._async_update_battery_metadata([storage])
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"]["raw"] == {**raw, "Pin": 2500}
+
+
+@pytest.mark.asyncio
 async def test_battery_schedule_writes() -> None:
     """Schedule changes start from a fresh read and preserve the current power values."""
     _, api, runtime, coordinator = _base_coordinator()
@@ -683,8 +755,16 @@ async def test_battery_schedule_writes() -> None:
         "Pout": 2000,
     }
     fresh_slots = BatterySchedule.decode_schedule(raw)
-    api.get_schedule.return_value = {"raw": raw, "slots": fresh_slots}
     added = ScheduleSlot(8, 0, 1, "charge")
+    written_raw = {**raw, "Tus": [added.to_raw(), 0, 0, 0, 0, 0]}
+    after_write = {
+        "raw": written_raw,
+        "slots": BatterySchedule.decode_schedule(written_raw),
+        "Pin": 1000,
+        "Pout": 2000,
+    }
+    api.get_schedule.side_effect = [{"raw": raw, "slots": fresh_slots}, after_write]
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {}}
     seen: dict[str, list[ScheduleSlot]] = {}
 
     def add_tuesday(slots: dict[str, list[ScheduleSlot]]) -> dict[str, list[ScheduleSlot]]:
@@ -695,7 +775,7 @@ async def test_battery_schedule_writes() -> None:
     await coordinator.modify_battery_schedule("bat", add_tuesday)
 
     # The change is based on what the inverter holds now, not on the hourly cache.
-    api.get_schedule.assert_awaited_once()
+    assert api.get_schedule.await_count == 2
     assert seen == {day: [] for day in BatterySchedule.DAYS} | {"Mon": [], "Wen": [wednesday]}
     assert fresh_slots == BatterySchedule.decode_schedule(raw)
     api.set_schedule_slots.assert_awaited_once_with(
@@ -708,10 +788,20 @@ async def test_battery_schedule_writes() -> None:
         }
     )
 
+    # The schedule read back after the write is what the entities now show.
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is after_write
+
+    after_power = {**after_write, "Pin": 1200, "Pout": 2200}
+    api.get_schedule.side_effect = [after_power, after_power]
     await coordinator.set_battery_schedule_power(1200, 2200)
     api.set_schedule_power.assert_awaited_once_with(1200, 2200)
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is after_power
+    await coordinator.set_battery_schedule_power(pout=2200)
+    api.set_schedule_power.assert_awaited_with(None, 2200)
+
+    assert runtime.coordinator.async_update_listeners.call_count == 3
     await asyncio.sleep(0)
-    assert runtime.coordinator.async_request_refresh.await_count == 2
+    runtime.coordinator.async_request_refresh.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -772,8 +862,8 @@ async def test_battery_schedule_change_is_not_written_when_it_cannot_be_based_on
 
 
 @pytest.mark.asyncio
-async def test_replace_battery_schedule_day_uses_fresh_schedule_and_requests_refresh() -> None:
-    """Replacement preserves the live schedule and requests metadata refresh after one write."""
+async def test_replace_battery_schedule_day_uses_fresh_schedule_and_publishes_the_read_back() -> None:
+    """Replacement preserves the live schedule and publishes the schedule read after one write."""
     _, api, runtime, coordinator = _base_coordinator()
     monday_slot = ScheduleSlot(1, 0, 1, "charge")
     wednesday_slot = ScheduleSlot(18, 30, 2, "discharge")
@@ -785,12 +875,23 @@ async def test_replace_battery_schedule_day_uses_fresh_schedule_and_requests_ref
         "Pout": 2000,
     }
     replacement = [ScheduleSlot(8, 0, 1, "charge")]
-    api.get_schedule.return_value = {
-        "raw": raw_schedule,
-        "slots": BatterySchedule.decode_schedule(raw_schedule),
-        "Pin": 1000,
+    written_raw = {**raw_schedule, "Tus": [replacement[0].to_raw(), 0, 0, 0, 0, 0], "Pin": 3000}
+    after_write = {
+        "raw": written_raw,
+        "slots": BatterySchedule.decode_schedule(written_raw),
+        "Pin": 3000,
         "Pout": 2000,
     }
+    api.get_schedule.side_effect = [
+        {
+            "raw": raw_schedule,
+            "slots": BatterySchedule.decode_schedule(raw_schedule),
+            "Pin": 1000,
+            "Pout": 2000,
+        },
+        after_write,
+    ]
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {}}
 
     await coordinator.replace_battery_schedule_day(
         "bat",
@@ -799,7 +900,7 @@ async def test_replace_battery_schedule_day_uses_fresh_schedule_and_requests_ref
         pin=3000,
     )
 
-    api.get_schedule.assert_awaited_once()
+    assert api.get_schedule.await_count == 2
     api.set_schedule_slots.assert_awaited_once_with(
         {
             "Mon": [ScheduleSlot(1, 0, 1, "charge").to_raw()],
@@ -809,8 +910,9 @@ async def test_replace_battery_schedule_day_uses_fresh_schedule_and_requests_ref
             "Pout": 2000,
         }
     )
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is after_write
     await asyncio.sleep(0)
-    runtime.coordinator.async_request_refresh.assert_awaited_once()
+    runtime.coordinator.async_request_refresh.assert_not_awaited()
 
 
 @pytest.mark.asyncio
