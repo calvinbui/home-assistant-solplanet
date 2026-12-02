@@ -167,6 +167,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         self._source_name = name
         self.failed_device_ids: set[str] = set()
         self._logged_unavailable_device_ids: set[str] = set()
+        self._device_failure_counts: dict[str, int] = {}
+        self._device_retry_after: dict[str, float] = {}
 
         super().__init__(
             hass,
@@ -229,26 +231,71 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         """Update this endpoint family's section of the shared cache."""
         raise NotImplementedError
 
-    def _set_failed_devices(self, failures: dict[str, Exception], successful_ids: set[str]) -> None:
-        """Record the devices that failed this update and log each change once.
+    def _backed_off_device_ids(self, device_ids: set[str]) -> set[str]:
+        """Return the devices to leave out of this update because they keep failing.
+
+        A device that failed MAX_FAILED_UPDATES updates in a row while another one answered is
+        only asked again every FAILED_UPDATE_INTERVAL, so a serial the gateway no longer knows
+        is not requested every minute. If that would leave no device to ask, all are asked:
+        when every device fails, the update fails and the whole poller backs off instead.
+        """
+        now = monotonic()
+        backed_off = {
+            device_id for device_id in device_ids if now < self._device_retry_after.get(device_id, 0)
+        }
+        return set() if backed_off == device_ids else backed_off
+
+    def _set_failed_devices(
+        self,
+        failures: dict[str, Exception],
+        successful_ids: set[str],
+        *,
+        skipped_ids: set[str] | frozenset[str] = frozenset(),
+        stub_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        """Record what this update learned about each device and log each change once.
+
+        `failures` were asked and failed; `successful_ids` answered with usable data. Devices in
+        `skipped_ids` were not asked because they are backed off, and those in `stub_ids`
+        answered with nothing usable. Neither is a failure or a recovery, so they stay as they
+        were: unavailable if they were failing, available if they were not.
 
         A device that stops answering while its peers update is logged once, and once more when it
-        answers again. When every device fails, the update itself fails and Home
+        answers again. When every device that was asked fails, the update itself fails and Home
         Assistant logs that instead.
         """
-        self.failed_device_ids = set(failures)
-        if failures and not successful_ids:
-            self._logged_unavailable_device_ids.intersection_update(failures)
+        still_failed = (skipped_ids | stub_ids) & self.failed_device_ids
+        self.failed_device_ids = set(failures) | still_failed
+        seen_ids = failures.keys() | successful_ids | skipped_ids | stub_ids
+        for state in (self._device_failure_counts, self._device_retry_after):
+            for device_id in state.keys() - seen_ids:
+                del state[device_id]
+
+        if failures and not successful_ids and not stub_ids:
+            self._logged_unavailable_device_ids.intersection_update(self.failed_device_ids)
             return
 
+        retry_after = monotonic() + FAILED_UPDATE_INTERVAL.total_seconds()
         for device_id, err in failures.items():
             if device_id not in self._logged_unavailable_device_ids:
                 _LOGGER.info(
                     "Solplanet %s %s is unavailable: %s", self._source_name, device_id, error_detail(err)
                 )
-        for device_id in self._logged_unavailable_device_ids & successful_ids:
-            _LOGGER.info("Solplanet %s %s is available again", self._source_name, device_id)
-        self._logged_unavailable_device_ids = set(failures)
+            failed_updates = self._device_failure_counts.get(device_id, 0) + 1
+            self._device_failure_counts[device_id] = failed_updates
+            if failed_updates >= MAX_FAILED_UPDATES:
+                self._device_retry_after[device_id] = retry_after
+        for device_id in stub_ids & self._device_retry_after.keys():
+            # The retry of a backed-off device said nothing either way, so it waits again.
+            self._device_retry_after[device_id] = retry_after
+        for device_id in successful_ids:
+            if device_id in self._logged_unavailable_device_ids:
+                _LOGGER.info("Solplanet %s %s is available again", self._source_name, device_id)
+            self._device_failure_counts.pop(device_id, None)
+            self._device_retry_after.pop(device_id, None)
+        self._logged_unavailable_device_ids = set(failures) | (
+            still_failed & self._logged_unavailable_device_ids
+        )
 
     async def set_inverter_power(self, on: bool) -> None:
         """Set inverter power (offset 200). 1=on, 0=off."""
@@ -1064,9 +1111,12 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
     async def _async_update_runtime_data(self) -> None:
         """Refresh live telemetry for all discovered inverters."""
         entries = self.runtime.data[INVERTER_IDENTIFIER]
+        skipped_ids = self._backed_off_device_ids(set(entries))
         failures: dict[str, Exception] = {}
 
         for inverter_id, entry in entries.items():
+            if inverter_id in skipped_ids:
+                continue
             try:
                 data = await self.api.get_inverter_data(inverter_id)
                 if (
@@ -1084,8 +1134,8 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
                     err,
                     exc_info=True,
                 )
-        successful_ids = entries.keys() - failures.keys()
-        self._set_failed_devices(failures, successful_ids)
+        successful_ids = entries.keys() - failures.keys() - skipped_ids
+        self._set_failed_devices(failures, successful_ids, skipped_ids=skipped_ids)
         if failures and not successful_ids:
             raise next(reversed(failures.values()))
 
@@ -1155,14 +1205,17 @@ class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):
     async def _async_update_runtime_data(self) -> None:
         """Refresh live telemetry for all discovered batteries."""
         entries = self.runtime.data[BATTERY_IDENTIFIER]
-        zero_filled_updates = 0
+        skipped_ids = self._backed_off_device_ids(set(entries))
+        zero_filled_ids: set[str] = set()
         failures: dict[str, Exception] = {}
 
         for battery_id, entry in entries.items():
+            if battery_id in skipped_ids:
+                continue
             try:
                 data = await self.api.get_battery_data(battery_id)
                 if is_zero_filled_battery_payload(data):
-                    zero_filled_updates += 1
+                    zero_filled_ids.add(battery_id)
                     _LOGGER.debug(
                         "Ignoring transient zero-filled battery data for %s",
                         battery_id,
@@ -1195,15 +1248,16 @@ class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):
                     err,
                     exc_info=True,
                 )
-        successful_ids = entries.keys() - failures.keys()
-        self._set_failed_devices(failures, successful_ids)
-        if len(successful_ids) > zero_filled_updates:
+        # A zero-filled reply is neither a failure nor a recovery: the battery stays as it was.
+        successful_ids = entries.keys() - failures.keys() - skipped_ids - zero_filled_ids
+        self._set_failed_devices(failures, successful_ids, skipped_ids=skipped_ids, stub_ids=zero_filled_ids)
+        if successful_ids:
             if self._zero_filled_update_count:
                 self._zero_filled_update_count = 0
                 self.update_interval = self._default_interval
             return
 
-        if zero_filled_updates:
+        if zero_filled_ids:
             self._zero_filled_update_count += 1
             if self._zero_filled_update_count == MAX_FAILED_UPDATES:
                 self.update_interval = self._error_interval
