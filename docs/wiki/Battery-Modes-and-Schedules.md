@@ -32,7 +32,9 @@ The ASW008K/010K-SH manual also says Custom mode requires the Ai-Dongle to maint
 8. Choose the day, start time, duration, and whether the slot should charge or discharge.
 9. Perform the action once for each slot you need.
 
-Every schedule action reads the current schedule from the inverter immediately before it writes, so slots you added in the Solplanet app are kept. If the schedule cannot be read, the action fails and nothing is written.
+Every schedule action, and every change to **Schedule input power** or **Schedule output power**, reads the current schedule from the inverter immediately before it writes, so slots you added in the Solplanet app are kept. If the schedule cannot be read, or the reply does not list all seven days and both powers, the change fails and nothing is written.
+
+After the write, the integration reads the schedule back once and updates the schedule entities from it. It only falls back to a full metadata refresh if that read fails, is incomplete, or does not show the change. An incomplete reply during a refresh is ignored, so the entities keep the last complete schedule.
 
 Each **Set Schedule Slots** call adds one slot to the schedule the inverter currently holds; it does not replace existing slots. You can add up to six non-overlapping slots per day. A slot can start on the hour or half-hour and last one to four whole hours. Keep every slot within one day and do not use a duration that carries it past midnight.
 

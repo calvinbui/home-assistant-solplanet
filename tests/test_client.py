@@ -605,15 +605,12 @@ async def test_v2_get_schedule() -> None:
 )
 async def test_v2_set_schedule_power_response_validation(response: object, raises: bool) -> None:
     """Explicit schedule failures raise while known and opaque successes pass."""
-    current = {
-        "slots": {day: [] for day in BatterySchedule.DAYS},
-        "Pin": 100,
-        "Pout": 200,
-    }
     client = MagicMock()
+    client.get = AsyncMock(
+        return_value={**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 100, "Pout": 200}
+    )
     client.post = AsyncMock(return_value=response)
     api = SolplanetApiV2(client)
-    api.get_schedule = AsyncMock(return_value=current)  # type: ignore[method-assign]
     call = api.set_schedule_power(pin=300)
     if raises:
         with pytest.raises(RuntimeError, match="Schedule update failed"):
@@ -628,19 +625,27 @@ async def test_v2_set_schedule_power_response_validation(response: object, raise
 
 async def test_v2_schedule_power_keeps_unspecified_values() -> None:
     """Unspecified pin and pout values are retained from the inverter."""
-    current = {
-        "slots": {day: [] for day in BatterySchedule.DAYS},
-        "Pin": 100,
-        "Pout": 200,
-    }
     client = MagicMock()
+    client.get = AsyncMock(
+        return_value={**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": 100, "Pout": 200}
+    )
     client.post = AsyncMock(return_value={"dat": "ok"})
     api = SolplanetApiV2(client)
-    api.get_schedule = AsyncMock(return_value=current)  # type: ignore[method-assign]
     await api.set_schedule_power()
     request = client.post.await_args.args[1]
     assert request.value["Pin"] == 100
     assert request.value["Pout"] == 200
+
+
+@pytest.mark.parametrize("method", ["set_schedule_pin", "set_schedule_pout"])
+async def test_schedule_power_rejects_partial_initial_read(method: str) -> None:
+    """Never rewrite a schedule using powers or days defaulted by the decoder."""
+    client = MagicMock()
+    client.get = AsyncMock(return_value={"Pin": 1000})
+    client.post = AsyncMock()
+    with pytest.raises(ValueError, match="empty or malformed schedule"):
+        await getattr(SolplanetApiV2(client), method)(2500)
+    client.post.assert_not_awaited()
 
 
 async def test_v2_schedule_pin_and_pout_helpers() -> None:

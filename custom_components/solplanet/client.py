@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from dataclasses import asdict, dataclass, fields, is_dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, TypeGuard, cast
 
 from aiohttp import ClientError, ClientResponse, ClientResponseError, ClientSession, ClientTimeout
 
@@ -515,6 +515,22 @@ class BatterySchedule:
     """Helper for battery schedule operations."""
 
     DAYS: ClassVar[list[str]] = ["Mon", "Tus", "Wen", "Thu", "Fri", "Sat", "Sun"]
+
+    @staticmethod
+    def is_complete(raw: object) -> TypeGuard[dict[str, Any]]:
+        """Return whether the inverter supplied both powers and every slot for all seven days."""
+        if not isinstance(raw, dict):
+            return False
+        return (
+            {"Pin", "Pout", *BatterySchedule.DAYS}.issubset(raw)
+            and all(
+                isinstance(raw[day], list)
+                and len(raw[day]) == 6
+                and all(isinstance(code, int) and not isinstance(code, bool) for code in raw[day])
+                for day in BatterySchedule.DAYS
+            )
+            and all(isinstance(raw[key], int) and not isinstance(raw[key], bool) for key in ("Pin", "Pout"))
+        )
 
     @staticmethod
     def decode_schedule(raw_schedule: dict) -> dict[str, list[ScheduleSlot]]:
@@ -1223,6 +1239,8 @@ class SolplanetApiV2(ModbusApiMixin):
     async def set_schedule_power(self, pin: int | None = None, pout: int | None = None) -> None:
         """Set battery schedule power configuration."""
         current = await self.get_schedule()
+        if not BatterySchedule.is_complete(current.get("raw")):
+            raise ValueError("The inverter returned an empty or malformed schedule")
         schedule = BatterySchedule.encode_schedule(
             current["slots"],
             pin=pin if pin is not None else current["Pin"],

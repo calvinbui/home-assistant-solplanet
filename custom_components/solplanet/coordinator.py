@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from time import monotonic
-from typing import Any, TypeGuard, cast, override
+from typing import Any, cast, override
 
 from aiohttp import ClientResponseError
 from homeassistant.config_entries import ConfigEntry
@@ -65,27 +65,6 @@ MAX_FAILED_UPDATES = 3
 type SolplanetData = dict[str, dict[str, dict[str, Any]]]
 type ScheduleSlots = dict[str, list[ScheduleSlot]]
 type ScheduleModifier = Callable[[ScheduleSlots], ScheduleSlots]
-
-
-def _is_complete_raw_schedule(raw_schedule: object) -> TypeGuard[dict[str, Any]]:
-    """Return whether a raw inverter response contains every schedule field."""
-    if not isinstance(raw_schedule, dict):
-        return False
-
-    required_keys = {"Pin", "Pout", *BatterySchedule.DAYS}
-    return (
-        required_keys.issubset(raw_schedule)
-        and all(
-            isinstance(raw_schedule[day], list)
-            and len(raw_schedule[day]) == 6
-            and all(isinstance(code, int) and not isinstance(code, bool) for code in raw_schedule[day])
-            for day in BatterySchedule.DAYS
-        )
-        and all(
-            isinstance(raw_schedule[power], int) and not isinstance(raw_schedule[power], bool)
-            for power in ("Pin", "Pout")
-        )
-    )
 
 
 def _empty_data() -> SolplanetData:
@@ -169,6 +148,15 @@ class SolplanetRuntimeData:
             "selected": modes.get_mode(info.type, info.mod_r),
         }
         batteries[sn] = entry
+        self.coordinator.async_update_listeners()
+
+    def store_battery_schedule(self, schedule: dict[str, Any]) -> None:
+        """Store a schedule read back after a write and notify the battery entities.
+
+        The schedule belongs to the gateway, so every battery shares it.
+        """
+        for entry in self.data[BATTERY_IDENTIFIER].values():
+            entry["schedule"] = schedule
         self.coordinator.async_update_listeners()
 
     async def async_request_metadata_refresh(self) -> None:
@@ -540,6 +528,36 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             ) from err
         self.runtime.store_battery_info(sn, info)
 
+    async def _async_read_back_schedule(self, written: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the schedule read straight after a write, if it shows what was written.
+
+        Runs in the same gateway turn as the write, so only the schedule is read again instead
+        of the whole inventory and every setting. `written` holds the values the write set,
+        keyed like the result of `get_schedule`. None means the read failed or does not show
+        those values, and the caller falls back to a full metadata refresh.
+        """
+        try:
+            schedule = await self.__api.get_schedule()
+        except Exception as err:
+            _LOGGER.debug("Failed reading back the battery schedule: %s", err, exc_info=True)
+            return None
+        # The decoder fills missing days and powers with empty slots and zero.
+        # Only publish those defaults if the dongle actually reported them.
+        if not BatterySchedule.is_complete(schedule.get("raw")):
+            _LOGGER.debug("Battery schedule read-back is incomplete")
+            return None
+        if any(schedule.get(key) != value for key, value in written.items()):
+            _LOGGER.debug("Battery schedule read-back does not show the written values: %s", written)
+            return None
+        return schedule
+
+    def _publish_schedule_read_back(self, schedule: dict[str, Any] | None) -> None:
+        """Store a schedule read-back, or request a metadata refresh when there is none."""
+        if schedule is None:
+            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+            return
+        self.runtime.store_battery_schedule(schedule)
+
     async def modify_battery_schedule(self, sn: str, modify: ScheduleModifier) -> None:
         """Apply a change to a freshly read schedule and write the result once.
 
@@ -553,7 +571,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
             async with self.runtime.coordinator_lock:
                 current = await self.__api.get_schedule()
                 raw = current.get("raw")
-                if not _is_complete_raw_schedule(raw):
+                if not BatterySchedule.is_complete(raw):
                     raise ValueError("The inverter returned an empty or malformed schedule")
                 slots = modify({day: list(current["slots"][day]) for day in BatterySchedule.DAYS})
                 _LOGGER.debug("Setting schedule slots for %s: %s", sn, slots)
@@ -564,7 +582,14 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 )
                 _LOGGER.debug("Encoded schedule: %s", raw_schedule)
                 await self.__api.set_schedule_slots(raw_schedule)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {
+                        "slots": {day: slots.get(day, []) for day in BatterySchedule.DAYS},
+                        "Pin": raw["Pin"],
+                        "Pout": raw["Pout"],
+                    }
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -593,7 +618,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 current = await self.__api.get_schedule()
                 current_slots = current["slots"]
                 raw_schedule = current.get("raw")
-                if not _is_complete_raw_schedule(raw_schedule):
+                if not BatterySchedule.is_complete(raw_schedule):
                     raise ValueError("The inverter returned an empty or malformed schedule")
 
                 new_slots = {
@@ -608,7 +633,10 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 )
                 _LOGGER.debug("Replacing schedule day %s for %s", day, sn)
                 await self.__api.set_schedule_slots(encoded_schedule)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {"slots": new_slots, "Pin": encoded_schedule["Pin"], "Pout": encoded_schedule["Pout"]}
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -626,7 +654,10 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_power(pin, pout)
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
+                schedule = await self._async_read_back_schedule(
+                    {key: value for key, value in (("Pin", pin), ("Pout", pout)) if value is not None}
+                )
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -644,7 +675,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_pin(pin)
-            await self.runtime.async_request_metadata_refresh()
+                schedule = await self._async_read_back_schedule({"Pin": pin})
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -662,7 +694,8 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         try:
             async with self.runtime.coordinator_lock:
                 await self.__api.set_schedule_pout(pout)
-            await self.runtime.async_request_metadata_refresh()
+                schedule = await self._async_read_back_schedule({"Pout": pout})
+            self._publish_schedule_read_back(schedule)
         except NotImplementedError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -883,6 +916,9 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
         schedule: dict[str, Any] | None = None
         try:
             schedule = await self.api.get_schedule()
+            if not BatterySchedule.is_complete(schedule.get("raw")):
+                _LOGGER.debug("Ignoring incomplete battery schedule from metadata refresh")
+                schedule = None
         except Exception as err:
             _LOGGER.debug("Failed fetching battery schedule: %s", err, exc_info=True)
 
