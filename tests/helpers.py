@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from homeassistant.helpers import entity_registry as er
 
@@ -161,8 +161,10 @@ class FakeCoordinator:
     def __init__(self, data: dict[str, dict] | None = None) -> None:
         self.data = data or integration_data()
         self.runtime = self
+        self.coordinator = self
         self.known_entity_ids = defaultdict(set)
         self.unlisted_device_ids: dict[str, set[str]] = {}
+        self.async_request_recovery_refresh = Mock()
         self.last_update_success = True
         self.failed_device_ids: set[str] = set()
         self.listeners: list = []

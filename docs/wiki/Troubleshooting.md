@@ -56,6 +56,17 @@ The integration does not delete devices automatically, because the dongle can le
 
 Home Assistant refuses the deletion while the dongle still reports the device. Wait for the next hourly inventory check, or reload the integration, and try again.
 
+Until you delete it, the old device stays safe to leave in place:
+
+- Controls that act on the whole system are refused through a device whose inverter the dongle no longer reports, with the message that the device is no longer reported. That covers the inverter **Power** switch, the battery **Power** and **Sleep** switches, the LED colour and brightness, **Schedule input power**, **Schedule output power**, and the schedule actions. Use the entities of the new device instead.
+- A meter the dongle no longer reports shows no live readings and cannot be the target of a power-limit action.
+
+## A Control Says The Device Is No Longer Reported
+
+The dongle left the device out of its last inventory. If the hardware was replaced, see the section above. If nothing was replaced, the dongle sent one incomplete reply: the integration reads the inventory again straight away, and at most once every 10 minutes after that, so the next attempt usually succeeds. The command you sent was not applied and is not repeated for you.
+
+A battery that is left out while its inverter is still reported keeps working, because it is the same hardware. A meter that is reported again shows readings from the next live update, up to a minute later.
+
 ## Energy Now View Is Empty
 
 The `/energy/now` view shows the live power flow between solar, battery, grid, and home. If it is empty while `/energy/electricity` shows data, the live flow cannot be drawn because no power source has a power entity configured.

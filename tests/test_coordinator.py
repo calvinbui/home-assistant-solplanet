@@ -11,7 +11,8 @@ from aiohttp import ClientResponseError
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from pytest_homeassistant.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.solplanet.client import (
     BatteryConfigNotAppliedError,
@@ -35,6 +36,7 @@ from custom_components.solplanet.const import (
 )
 from custom_components.solplanet.coordinator import (
     FAILED_UPDATE_INTERVAL,
+    RECOVERY_REFRESH_COOLDOWN,
     SolplanetBatteryUpdateCoordinator,
     SolplanetDataUpdateCoordinator,
     SolplanetDongleUpdateCoordinator,
@@ -44,6 +46,7 @@ from custom_components.solplanet.coordinator import (
     SolplanetRuntimeData,
     _is_enabled,
     _legacy_meter_payload_looks_valid,
+    validate_meter_write_target,
 )
 from custom_components.solplanet.modbus import DataType
 
@@ -95,8 +98,11 @@ def _base_coordinator(
     )
     runtime.metadata_coordinator = SimpleNamespace(
         async_request_refresh=AsyncMock(),
+        async_request_recovery_refresh=Mock(),
         async_update_listeners=Mock(),
     )
+    # A hybrid inverter and its battery share one serial, and the gateway lists it.
+    runtime.data[INVERTER_IDENTIFIER] = {"bat": {}}
     return hass, api, runtime, coordinator
 
 
@@ -382,6 +388,12 @@ async def test_base_coordinator_helpers_and_update_contract() -> None:
     }
     assert coordinator.api is api
     assert coordinator.get_max_inverter_rate_w() == 12000
+    # A kept inverter may have been replaced, so a listed one decides the rating.
+    runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"large"}
+    assert coordinator.get_max_inverter_rate_w() == 5000
+    # With no listed rating the kept inverter is the same hardware in a reply that left it out.
+    runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"large", "small"}
+    assert coordinator.get_max_inverter_rate_w() == 12000
     coordinator.data = None
     assert coordinator.get_max_inverter_rate_w() == 10000
 
@@ -430,7 +442,7 @@ async def test_base_coordinator_resets_backoff_after_success() -> None:
 async def test_inverter_power_write_and_v1_error() -> None:
     """Inverter power writes the documented register and normalizes V1 errors."""
     _, api, runtime, coordinator = _base_coordinator()
-    await coordinator.set_inverter_power(True)
+    await coordinator.set_inverter_power(True, sn="bat")
     api.modbus_write_single_holding_register.assert_awaited_once_with(
         data_type=DataType.U16,
         device_address=3,
@@ -442,12 +454,12 @@ async def test_inverter_power_write_and_v1_error() -> None:
 
     api.modbus_write_single_holding_register.side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_inverter_power(False)
+        await coordinator.set_inverter_power(False, sn="bat")
     _assert_translated_exception(exc_info.value, "modbus_unsupported_v1")
 
     api.modbus_write_single_holding_register.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_inverter_power(False)
+        await coordinator.set_inverter_power(False, sn="bat")
     _assert_translated_exception(
         exc_info.value,
         "inverter_power_failed",
@@ -506,7 +518,7 @@ async def test_queued_meter_write_rechecks_target(method: str, retained: bool) -
     """A refresh that replaces the main meter ahead of a queued write prevents the POST."""
     _, api, runtime, coordinator = _base_coordinator()
     meters = runtime.data[METER_IDENTIFIER]
-    meters["old"] = {"app_info": {}, "app_data": {}}
+    meters["old"] = {"app_info": {}, "app_role": "main", "app_data": {}}
     async with runtime.coordinator_lock:
         write = asyncio.create_task(getattr(coordinator, method)({"target": 500}, sn="old"))
         await asyncio.sleep(0)
@@ -519,8 +531,100 @@ async def test_queued_meter_write_rechecks_target(method: str, retained: bool) -
 
     with pytest.raises(ServiceValidationError) as exc_info:
         await write
-    _assert_translated_exception(exc_info.value, "invalid_action_target", {"target": "old"})
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "old"})
     api.client.post.assert_not_awaited()
+    runtime.coordinator.async_request_recovery_refresh.assert_called_once_with()
+
+
+def _complete_schedule(pin: int = 1000, pout: int = 900) -> dict:
+    raw = {**dict.fromkeys(BatterySchedule.DAYS, [0] * 6), "Pin": pin, "Pout": pout}
+    return {"raw": raw, "slots": BatterySchedule.decode_schedule(raw), "Pin": pin, "Pout": pout}
+
+
+GATEWAY_WIDE_WRITES = {
+    "inverter-power": lambda coordinator, sn: coordinator.set_inverter_power(False, sn=sn),
+    "battery-power": lambda coordinator, sn: coordinator.set_battery_power(False, sn=sn),
+    "battery-sleep": lambda coordinator, sn: coordinator.set_battery_sleep_enabled(True, sn=sn),
+    "led-colour": lambda coordinator, sn: coordinator.set_battery_led_color_index(3, sn=sn),
+    "led-brightness": lambda coordinator, sn: coordinator.set_battery_led_brightness(75, sn=sn),
+    "schedule-pin": lambda coordinator, sn: coordinator.set_battery_schedule_pin(sn, 2500),
+    "schedule-pout": lambda coordinator, sn: coordinator.set_battery_schedule_pout(sn, 3000),
+    "schedule-power": lambda coordinator, sn: coordinator.set_battery_schedule_power(1200, 2200, sn=sn),
+    "schedule-slots": lambda coordinator, sn: coordinator.modify_battery_schedule(sn, lambda slots: slots),
+    "schedule-day": lambda coordinator, sn: coordinator.replace_battery_schedule_day(sn, "Mon", []),
+}
+
+
+def _gateway_requests(api: SimpleNamespace) -> int:
+    """Count every request a gateway-wide write could have sent."""
+    return sum(
+        getattr(api, name).await_count
+        for name in (
+            "modbus_write_single_holding_register",
+            "modbus_write_multiple_holding_registers",
+            "get_schedule",
+            "set_schedule_pin",
+            "set_schedule_pout",
+            "set_schedule_power",
+            "set_schedule_slots",
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", GATEWAY_WIDE_WRITES.values(), ids=GATEWAY_WIDE_WRITES)
+@pytest.mark.parametrize("kept", [True, False], ids=["kept", "deleted"])
+async def test_gateway_wide_write_is_refused_through_a_device_whose_inverter_is_not_listed(
+    write, kept: bool
+) -> None:
+    """These commands carry no serial, so through an old device they would reach its replacement."""
+    _, api, runtime, coordinator = _base_coordinator()
+    runtime.data[INVERTER_IDENTIFIER] = {"new": {}}
+    if kept:
+        runtime.data[INVERTER_IDENTIFIER]["old"] = {}
+        runtime.data[BATTERY_IDENTIFIER]["old"] = {}
+        runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"old"}
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await write(coordinator, "old")
+
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "old"})
+    assert _gateway_requests(api) == 0
+    runtime.coordinator.async_request_recovery_refresh.assert_called_once_with()
+    await asyncio.sleep(0)
+    runtime.coordinator.async_request_refresh.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", GATEWAY_WIDE_WRITES.values(), ids=GATEWAY_WIDE_WRITES)
+async def test_gateway_wide_write_is_sent_while_only_the_battery_is_left_out(write) -> None:
+    """Issue #42: the inverter is still listed, so its battery is the same hardware."""
+    _, api, runtime, coordinator = _base_coordinator()
+    runtime.data[BATTERY_IDENTIFIER]["bat"] = {}
+    runtime.unlisted_device_ids[BATTERY_IDENTIFIER] = {"bat"}
+    api.get_schedule.return_value = _complete_schedule()
+
+    await write(coordinator, "bat")
+
+    assert _gateway_requests(api) > 0
+    runtime.coordinator.async_request_recovery_refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_queued_gateway_wide_write_rechecks_its_inverter() -> None:
+    """A refresh that replaces the inverter ahead of a queued write prevents the write."""
+    _, api, runtime, coordinator = _base_coordinator()
+    async with runtime.coordinator_lock:
+        write = asyncio.create_task(coordinator.set_inverter_power(False, sn="bat"))
+        await asyncio.sleep(0)
+        assert not write.done()
+        runtime.data[INVERTER_IDENTIFIER]["replacement"] = {}
+        runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"bat"}
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await write
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "bat"})
+    api.modbus_write_single_holding_register.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -636,7 +740,7 @@ async def test_battery_more_setting_writes(
 ) -> None:
     """Battery more-settings helpers map values to their Modbus registers."""
     _, api, runtime, coordinator = _base_coordinator()
-    await getattr(coordinator, method_name)(argument)
+    await getattr(coordinator, method_name)(argument, sn="bat")
     api.modbus_write_multiple_holding_registers.assert_awaited_once_with(
         device_address=3,
         register_address=40001 + expected_offset,
@@ -651,12 +755,12 @@ async def test_battery_more_setting_v1_error() -> None:
     _, api, _, coordinator = _base_coordinator(version="v1")
     api.modbus_write_multiple_holding_registers.side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_power(False)
+        await coordinator.set_battery_power(False, sn="bat")
     _assert_translated_exception(exc_info.value, "modbus_unsupported_v1")
 
     api.modbus_write_multiple_holding_registers.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_power(False)
+        await coordinator.set_battery_power(False, sn="bat")
     _assert_translated_exception(
         exc_info.value,
         "battery_operation_failed",
@@ -819,10 +923,10 @@ async def test_battery_schedule_writes() -> None:
 
     after_power = {**after_write, "Pin": 1200, "Pout": 2200}
     api.get_schedule.side_effect = [after_power, after_power]
-    await coordinator.set_battery_schedule_power(1200, 2200)
+    await coordinator.set_battery_schedule_power(1200, 2200, sn="bat")
     api.set_schedule_power.assert_awaited_once_with(1200, 2200)
     assert runtime.data[BATTERY_IDENTIFIER]["bat"]["schedule"] is after_power
-    await coordinator.set_battery_schedule_power(pout=2200)
+    await coordinator.set_battery_schedule_power(pout=2200, sn="bat")
     api.set_schedule_power.assert_awaited_with(None, 2200)
 
     assert runtime.coordinator.async_update_listeners.call_count == 3
@@ -874,12 +978,12 @@ async def test_battery_schedule_change_is_not_written_when_it_cannot_be_based_on
 
     api.set_schedule_power.side_effect = NotImplementedError
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_schedule_power()
+        await coordinator.set_battery_schedule_power(sn="bat")
     _assert_translated_exception(exc_info.value, "battery_operation_unsupported_v1")
 
     api.set_schedule_power.side_effect = RuntimeError("offline")
     with pytest.raises(HomeAssistantError) as exc_info:
-        await coordinator.set_battery_schedule_power()
+        await coordinator.set_battery_schedule_power(sn="bat")
     _assert_translated_exception(
         exc_info.value,
         "battery_operation_failed",
@@ -1291,6 +1395,219 @@ async def test_metadata_keeps_an_inverter_missing_from_one_inventory_read() -> N
     assert runtime.unlisted_device_ids == {INVERTER_IDENTIFIER: set(), BATTERY_IDENTIFIER: set()}
 
 
+def _metadata_coordinator(hass: HomeAssistant):
+    """Return a metadata coordinator on a running Home Assistant, with its API double."""
+    api = _api()
+    api.client.post.side_effect = RuntimeError("no app protocol")
+    api.get_meter_info.side_effect = RuntimeError("no meter")
+    api.get_battery_info.return_value = GetBatteryInfoResponse(type=1, mod_r=2)
+    api.get_schedule.return_value = _complete_schedule()
+    runtime = SolplanetRuntimeData(api)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    coordinator = SolplanetMetadataUpdateCoordinator(hass, runtime, entry)
+    runtime.metadata_coordinator = coordinator
+    return api, runtime, coordinator
+
+
+def _list_hybrids(api: SimpleNamespace, *serials: str) -> None:
+    """Make the inventory list these hybrid inverters, each with its battery."""
+    api.get_inverter_info.return_value = SimpleNamespace(
+        inv=[GetInverterInfoItemResponse(isn=serial, mty=11) for serial in serials]
+    )
+
+
+async def _refresh(hass: HomeAssistant, coordinator: SolplanetMetadataUpdateCoordinator) -> None:
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+
+async def test_one_follow_up_refresh_however_many_devices_an_inventory_leaves_out(hass) -> None:
+    """A device that goes missing is looked for again at once, instead of an hour later."""
+    api, runtime, coordinator = _metadata_coordinator(hass)
+    _list_hybrids(api, "old-1", "old-2")
+    await _refresh(hass, coordinator)
+    assert api.get_inverter_info.await_count == 1
+
+    # Two inverters and their two batteries go missing in one reply.
+    _list_hybrids(api, "new")
+    await _refresh(hass, coordinator)
+    assert runtime.unlisted_device_ids[INVERTER_IDENTIFIER] == {"old-1", "old-2"}
+    assert runtime.unlisted_device_ids[BATTERY_IDENTIFIER] == {"old-1", "old-2"}
+    assert api.get_inverter_info.await_count == 3
+
+    # Devices that were already unlisted ask for nothing more.
+    await _refresh(hass, coordinator)
+    assert api.get_inverter_info.await_count == 4
+    assert coordinator._cancel_deferred_recovery_refresh is None
+    await coordinator.async_shutdown()
+
+
+async def test_follow_up_refresh_starts_after_the_refresh_that_asked_for_it_has_finished(hass) -> None:
+    """Metadata refreshes never overlap, even while the first one is still announcing devices."""
+    api, runtime, coordinator = _metadata_coordinator(hass)
+    events: list[str] = []
+    read_inventory = coordinator._async_update_runtime_data
+
+    async def traced_read() -> None:
+        events.append("read starts")
+        await read_inventory()
+        events.append("read ends")
+
+    async def refresh_new_inverter() -> None:
+        # Announcing a new device yields to the event loop before the refresh is complete.
+        events.append("discovery starts")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        events.append("discovery ends")
+
+    coordinator._async_update_runtime_data = traced_read
+    runtime.inverter_coordinator = SimpleNamespace(async_refresh=refresh_new_inverter)
+    remove_listener = coordinator.async_add_listener(lambda: events.append("listeners notified"))
+    _list_hybrids(api, "old")
+    await _refresh(hass, coordinator)
+
+    events.clear()
+    _list_hybrids(api, "new")
+    await _refresh(hass, coordinator)
+
+    assert events == [
+        "read starts",
+        "read ends",
+        "discovery starts",
+        "discovery ends",
+        "listeners notified",
+        "read starts",
+        "read ends",
+        "listeners notified",
+    ]
+    remove_listener()
+    await coordinator.async_shutdown()
+
+
+async def test_follow_up_refresh_is_requested_when_the_refresh_that_lost_a_device_fails(hass) -> None:
+    """The device still went missing, so the inventory is read again all the same."""
+    api, _runtime, coordinator = _metadata_coordinator(hass)
+    _list_hybrids(api, "old")
+    await _refresh(hass, coordinator)
+
+    _list_hybrids(api, "new")
+    with patch.object(
+        coordinator, "_async_update_meter_metadata", AsyncMock(side_effect=[RuntimeError("boom"), None])
+    ):
+        await _refresh(hass, coordinator)
+    assert api.get_inverter_info.await_count == 3
+    assert coordinator.last_update_success
+    await coordinator.async_shutdown()
+
+
+async def _lose_a_device_during_the_cooldown(hass: HomeAssistant, clock: Mock):
+    """Lose one device, which starts the cooldown, then two more while it is running."""
+    api, runtime, coordinator = _metadata_coordinator(hass)
+    _list_hybrids(api, "a", "b", "c")
+    await _refresh(hass, coordinator)
+    _list_hybrids(api, "b", "c")
+    await _refresh(hass, coordinator)
+    assert api.get_inverter_info.await_count == 3
+
+    clock.return_value += 60
+    _list_hybrids(api, "c")
+    await _refresh(hass, coordinator)
+    pending = coordinator._cancel_deferred_recovery_refresh
+    assert pending is not None
+    clock.return_value += 60
+    _list_hybrids(api, "d")
+    await _refresh(hass, coordinator)
+    # Both disappearances share the one check, and neither read the inventory again yet.
+    assert coordinator._cancel_deferred_recovery_refresh is pending
+    assert api.get_inverter_info.await_count == 5
+    assert runtime.unlisted_device_ids[INVERTER_IDENTIFIER] == {"a", "b", "c"}
+    return api, coordinator
+
+
+async def test_device_that_goes_missing_during_the_cooldown_is_checked_when_it_ends(hass) -> None:
+    """Deferred, not dropped: it would otherwise wait for the next hourly refresh."""
+    with patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock:
+        api, coordinator = await _lose_a_device_during_the_cooldown(hass, clock)
+
+        clock.return_value = 1000.0 + RECOVERY_REFRESH_COOLDOWN.total_seconds()
+        async_fire_time_changed(hass, dt_util.utcnow() + RECOVERY_REFRESH_COOLDOWN)
+        await hass.async_block_till_done()
+
+        assert api.get_inverter_info.await_count == 6
+        assert coordinator._cancel_deferred_recovery_refresh is None
+        await coordinator.async_shutdown()
+
+
+async def test_unloading_cancels_a_recovery_check_that_is_waiting(hass) -> None:
+    """Nothing reads the inventory after the entry is unloaded."""
+    with patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock:
+        api, coordinator = await _lose_a_device_during_the_cooldown(hass, clock)
+
+        await coordinator.async_shutdown()
+        assert coordinator._cancel_deferred_recovery_refresh is None
+
+        clock.return_value = 1000.0 + RECOVERY_REFRESH_COOLDOWN.total_seconds()
+        async_fire_time_changed(hass, dt_util.utcnow() + RECOVERY_REFRESH_COOLDOWN)
+        await hass.async_block_till_done()
+        assert api.get_inverter_info.await_count == 5
+
+
+async def test_refused_write_requests_a_recovery_refresh_once_per_cooldown(hass) -> None:
+    """A replaced inverter must not put the dongle back on an inventory read every minute."""
+    api, runtime, coordinator = _metadata_coordinator(hass)
+    runtime.data[INVERTER_IDENTIFIER] = {"new": {}, "old": {}}
+    runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"old"}
+
+    async def refused_write() -> None:
+        with pytest.raises(ServiceValidationError):
+            await coordinator.set_battery_schedule_pin("old", 2500)
+        await hass.async_block_till_done()
+
+    with (
+        patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock,
+        patch.object(coordinator, "async_request_refresh", AsyncMock()) as request_refresh,
+    ):
+        await refused_write()
+        assert request_refresh.await_count == 1
+
+        for elapsed in (60, RECOVERY_REFRESH_COOLDOWN.total_seconds() - 1):
+            clock.return_value = 1000.0 + elapsed
+            await refused_write()
+        assert request_refresh.await_count == 1
+        assert coordinator._cancel_deferred_recovery_refresh is None
+
+        clock.return_value = 1000.0 + RECOVERY_REFRESH_COOLDOWN.total_seconds()
+        await refused_write()
+        assert request_refresh.await_count == 2
+    api.set_schedule_pin.assert_not_awaited()
+    await coordinator.async_shutdown()
+
+
+async def test_write_goes_through_as_soon_as_the_inventory_lists_its_inverter_again(hass) -> None:
+    """The refused write is not replayed; the next one succeeds without waiting for the cooldown."""
+    api, runtime, coordinator = _metadata_coordinator(hass)
+    _list_hybrids(api, "inv")
+    await _refresh(hass, coordinator)
+    # One reply left the inverter out, and the follow-up read did too.
+    runtime.unlisted_device_ids[INVERTER_IDENTIFIER] = {"inv"}
+    runtime.unlisted_device_ids[BATTERY_IDENTIFIER] = {"inv"}
+    api.get_schedule.return_value = _complete_schedule(pin=2500)
+
+    with patch("custom_components.solplanet.coordinator.monotonic", return_value=1000.0) as clock:
+        with pytest.raises(ServiceValidationError):
+            await coordinator.set_battery_schedule_pin("inv", 2500)
+        api.set_schedule_pin.assert_not_awaited()
+        await hass.async_block_till_done()
+        assert api.get_inverter_info.await_count == 2
+        assert runtime.is_listed(INVERTER_IDENTIFIER, "inv")
+
+        clock.return_value += 60
+        await coordinator.set_battery_schedule_pin("inv", 2500)
+    api.set_schedule_pin.assert_awaited_once_with(2500)
+    await coordinator.async_shutdown()
+
+
 @pytest.mark.asyncio
 async def test_dongle_metadata_success_and_fallbacks() -> None:
     """Dongle metadata preserves diagnostics when network reads fail."""
@@ -1483,20 +1800,27 @@ async def test_app_meter_inventory_success_and_failures() -> None:
         "main": {
             "app_data": {"pac": 1},
             "app_info": {"sn": "main", "equipModel": 1},
+            "app_role": "main",
             "meter_req": {"enabled": 1},
         },
-        "addr_2": {"app_info": {"address": 2}},
+        "addr_2": {"app_info": {"address": 2}, "app_role": "sub"},
     }
 
     api.client.post.reset_mock(side_effect=True)
     api.client.post.side_effect = RuntimeError("offline")
     assert await coordinator._async_get_app_meter_inventory({}) is None
 
+    # A reply that carries neither meter list says nothing about the meters.
     api.client.post.side_effect = None
-    api.client.post.return_value = {"status": 500}
-    assert await coordinator._async_get_app_meter_inventory({}) is None
-    api.client.post.return_value = {"status": 200, "payload": {}}
-    assert await coordinator._async_get_app_meter_inventory({}) is None
+    for reply in (
+        {"status": 500},
+        {"status": 200},
+        {"status": 200, "payload": {}},
+        {"status": 200, "payload": ["mainMeter"]},
+        {"status": 200, "payload": {"mainMeter": "none", "subMeter": None}},
+    ):
+        api.client.post.return_value = reply
+        assert await coordinator._async_get_app_meter_inventory({}) is None
 
 
 @pytest.mark.asyncio
@@ -1509,22 +1833,22 @@ async def test_app_meter_configuration_failure_is_nonfatal() -> None:
     api.client.post.side_effect = [
         {
             "status": 200,
-            "payload": {"mainMeter": [], "subMeter": [{"address": 7}]},
+            "payload": {"mainMeter": [{"address": 7}], "subMeter": []},
         },
         RuntimeError("unsupported"),
     ]
     result = await coordinator._async_get_app_meter_inventory({})
-    assert result == {"addr_7": {"app_info": {"address": 7}, "app_data": None}}
+    assert result == {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}}
 
     api.client.post.side_effect = [
         {
             "status": 200,
-            "payload": {"mainMeter": [], "subMeter": [{"address": 7}]},
+            "payload": {"mainMeter": [{"address": 7}], "subMeter": []},
         },
         {"status": 500},
     ]
     result = await coordinator._async_get_app_meter_inventory({})
-    assert result == {"addr_7": {"app_info": {"address": 7}, "app_data": None}}
+    assert result == {"addr_7": {"app_info": {"address": 7}, "app_role": "main", "app_data": None}}
 
 
 @pytest.mark.asyncio
@@ -1721,8 +2045,14 @@ async def test_battery_all_failures_raise_and_empty_inventory_succeeds() -> None
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "missed_reply",
-    [RuntimeError("app protocol offline"), {"status": 500}, {"status": 200, "payload": {}}],
-    ids=["request-fails", "error-status", "lists-no-meters"],
+    [
+        RuntimeError("app protocol offline"),
+        {"status": 500},
+        {"status": 200},
+        {"status": 200, "payload": {}},
+        {"status": 200, "payload": {"mainMeter": "none"}},
+    ],
+    ids=["request-fails", "error-status", "no-payload", "no-meter-lists", "malformed-list"],
 )
 async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
     missed_reply: dict | Exception,
@@ -1743,7 +2073,9 @@ async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
     api.client.post.side_effect = [app_inventory, {"status": 200}]
     await read(inverter)
     meters = runtime.data[METER_IDENTIFIER]
-    assert meters == {"app": {"app_info": {"sn": "app"}, "app_data": None, "meter_req": {}}}
+    assert meters == {
+        "app": {"app_info": {"sn": "app"}, "app_role": "main", "app_data": None, "meter_req": {}}
+    }
 
     # The legacy endpoint would answer for the same serial.
     api.get_meter_info.side_effect = None
@@ -1755,7 +2087,7 @@ async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
     api.get_meter_info.assert_not_awaited()
     api.get_meter_data.assert_not_awaited()
     assert runtime.data[METER_IDENTIFIER] is meters
-    assert set(meters["app"]) == {"app_info", "app_data", "meter_req"}
+    assert set(meters["app"]) == {"app_info", "app_role", "app_data", "meter_req"}
     assert metadata._new_device_ids == {}
     assert not runtime.unlisted_device_ids.get(METER_IDENTIFIER)
 
@@ -1764,6 +2096,129 @@ async def test_known_app_meter_is_kept_when_one_app_inventory_is_missed(
     await live._async_update_runtime_data()
     assert meters["app"]["app_data"] == {"power": 300}
     assert live.failed_device_ids == set()
+
+
+def _app_meter_coordinators():
+    """Return the metadata and live meter coordinators of one gateway, with an inventory reader."""
+    hass = HomeAssistant("/tmp")
+    api = _api()
+    runtime = SolplanetRuntimeData(api)
+    metadata = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    live = SolplanetMeterUpdateCoordinator(hass, runtime, _entry(), timedelta(seconds=10))
+    runtime.metadata_coordinator = SimpleNamespace(async_request_recovery_refresh=Mock())
+    read_inventory = _inventory_reader(api, metadata)
+
+    async def read(payload: dict, *, meter_settings: bool = True) -> None:
+        """Answer the app meter inventory, and the settings request a listed main meter adds."""
+        replies = [{"status": 200, "payload": payload}]
+        if meter_settings:
+            replies.append({"status": 200, "payload": {"regulate": 10}})
+        api.client.post.reset_mock()
+        api.client.post.side_effect = replies
+        await read_inventory(GetInverterInfoItemResponse(isn="inv"))
+        assert api.client.post.await_count == len(replies)
+
+    async def poll(reading: dict | None) -> None:
+        """Run one live poll; `reading` is what the gateway would answer, None if not asked."""
+        api.client.post.reset_mock()
+        api.client.post.side_effect = [{"status": 200, "payload": reading}]
+        await live._async_update_runtime_data()
+        assert api.client.post.await_count == (0 if reading is None else 1)
+
+    return api, runtime, metadata, live, read, poll
+
+
+@pytest.mark.asyncio
+async def test_app_inventory_that_lists_no_meters_stops_reading_and_writing_the_known_meter() -> None:
+    """An inventory that answers with empty lists is evidence; a missed one is not."""
+    api, runtime, metadata, live, read, poll = _app_meter_coordinators()
+    await read({"mainMeter": [{"sn": "app"}]})
+    validate_meter_write_target(runtime, "app")
+    metadata._device_went_missing = False
+
+    # The legacy endpoint would answer for the same serial, but it is not asked.
+    api.get_meter_info.side_effect = None
+    api.get_meter_info.return_value = SimpleNamespace(sn="app")
+    await read({"mainMeter": [], "subMeter": []}, meter_settings=False)
+
+    assert set(runtime.data[METER_IDENTIFIER]) == {"app"}
+    assert runtime.unlisted_device_ids[METER_IDENTIFIER] == {"app"}
+    assert metadata._device_went_missing
+    api.get_meter_info.assert_not_awaited()
+
+    await poll(None)
+    assert live.failed_device_ids == {"app"}
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await live.set_meter_power_limit({"target": 500}, sn="app")
+    _assert_translated_exception(exc_info.value, "device_not_reported", {"serial": "app"})
+    api.client.post.assert_not_awaited()
+    runtime.coordinator.async_request_recovery_refresh.assert_called_once_with()
+
+    await read({"mainMeter": [{"sn": "app"}], "subMeter": []})
+    assert not runtime.unlisted_device_ids[METER_IDENTIFIER]
+    validate_meter_write_target(runtime, "app")
+    await poll({"power": 300})
+    assert runtime.data[METER_IDENTIFIER]["app"]["app_data"] == {"power": 300}
+    assert live.failed_device_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_each_app_meter_list_only_speaks_for_its_own_role() -> None:
+    """A missing or malformed list is no evidence that its meters are gone."""
+    _api_double, runtime, _metadata, _live, read, _poll = _app_meter_coordinators()
+    await read({"mainMeter": [{"sn": "main"}], "subMeter": [{"sn": "sub"}]})
+
+    def unlisted() -> set[str]:
+        return runtime.unlisted_device_ids[METER_IDENTIFIER]
+
+    # No main meter is listed, and nothing is said about sub-meters.
+    await read({"mainMeter": []}, meter_settings=False)
+    assert unlisted() == {"main"}
+    assert set(runtime.data[METER_IDENTIFIER]) == {"sub", "main"}
+
+    # An entry that cannot be read makes the sub-meter list no evidence either.
+    await read({"mainMeter": [{"sn": "main"}], "subMeter": ["unreadable"]})
+    assert unlisted() == set()
+
+    await read({"mainMeter": [{"sn": "main"}], "subMeter": []})
+    assert unlisted() == {"sub"}
+
+    # A meter that is already unlisted is not listed again by a reply that leaves its list out.
+    await read({"mainMeter": [{"sn": "main"}]})
+    assert unlisted() == {"sub"}
+    assert runtime.data[METER_IDENTIFIER]["sub"]["app_role"] == "sub"
+
+
+@pytest.mark.asyncio
+async def test_meter_that_moves_from_main_to_sub_gets_no_reading_and_accepts_no_write() -> None:
+    """Cached fields outlive a role, so only the list that named the meter decides."""
+    api, runtime, _metadata, live, read, poll = _app_meter_coordinators()
+    meters = runtime.data
+    await read({"mainMeter": [{"sn": "x"}]})
+    await poll({"power": 300})
+    assert meters[METER_IDENTIFIER]["x"]["app_data"] == {"power": 300}
+    assert meters[METER_IDENTIFIER]["x"]["meter_req"] == {"regulate": 10}
+
+    await read({"mainMeter": [], "subMeter": [{"sn": "x"}]}, meter_settings=False)
+    former_main = meters[METER_IDENTIFIER]["x"]
+    assert runtime.is_listed(METER_IDENTIFIER, "x")
+    assert former_main["app_role"] == "sub"
+    assert "app_data" not in former_main
+    assert "meter_req" not in former_main
+
+    await poll(None)
+    assert live.failed_device_ids == set()
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await live.set_meter_power_limit({"target": 500}, sn="x")
+    _assert_translated_exception(exc_info.value, "invalid_action_target", {"target": "x"})
+    api.client.post.assert_not_awaited()
+
+    # A new main meter takes the reading, and a serial named in both lists is a main meter.
+    await read({"mainMeter": [{"sn": "y"}], "subMeter": [{"sn": "x"}, {"sn": "y"}]})
+    await poll({"power": 500})
+    assert meters[METER_IDENTIFIER]["y"]["app_data"] == {"power": 500}
+    assert meters[METER_IDENTIFIER]["y"]["app_role"] == "main"
+    assert "app_data" not in meters[METER_IDENTIFIER]["x"]
 
 
 @pytest.mark.asyncio
@@ -1827,8 +2282,8 @@ async def test_meter_live_polling_paths() -> None:
     coordinator = SolplanetMeterUpdateCoordinator(hass, runtime, _entry(), timedelta(seconds=10))
 
     runtime.data[METER_IDENTIFIER] = {
-        "main": {"app_info": {}, "app_data": None},
-        "sub": {"app_info": {}},
+        "sub": {"app_info": {}, "app_role": "sub"},
+        "main": {"app_info": {}, "app_role": "main", "app_data": None},
     }
     api.client.post.return_value = {"status": 200, "payload": {"pac": 12}}
     await coordinator._async_update_runtime_data()

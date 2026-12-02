@@ -64,7 +64,7 @@ class SolplanetSwitch(SolplanetEntity, SwitchEntity):
     async def _call_coordinator(self, on: bool) -> None:
         """Call the coordinator setter for this switch."""
         method = getattr(self.coordinator, self.entity_description.coordinator_method)
-        await method(on)
+        await method(on, sn=self._isn)
 
 
 def create_inverter_switches(isn: str) -> list[SolplanetSwitchEntityDescription]:

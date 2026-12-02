@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.typing import UNDEFINED
@@ -509,6 +509,66 @@ async def test_battery_left_out_at_startup_keeps_its_device_and_returns(
 
 
 @pytest.mark.asyncio
+async def test_controls_of_a_replaced_inverter_do_not_reach_its_replacement(
+    hass, enable_custom_integrations
+) -> None:
+    """The old devices stay until they are deleted, but their gateway-wide controls are refused."""
+    api = _hybrid_system_api()
+    api.modbus_read_holding_registers = AsyncMock(return_value=[1, 0, 1, 50])
+    api.modbus_write_single_holding_register = AsyncMock()
+    entity_registry = er.async_get(hass)
+
+    def inventory(serial: str, rate: int) -> GetInverterInfoResponse:
+        item = GetInverterInfoItemResponse(isn=serial, mty=11, model="SH", rate=rate)
+        return GetInverterInfoResponse(inv=[item])
+
+    def entity_id(platform: str, unique_id: str) -> str:
+        found = entity_registry.async_get_entity_id(platform, DOMAIN, unique_id)
+        assert found is not None
+        return found
+
+    api.get_inverter_info.return_value = inventory("OLD", 10000)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "inverter.local"}, minor_version=4)
+    entry.add_to_hass(hass)
+    with patch.object(integration.SolplanetApiAdapter, "create", AsyncMock(return_value=api)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    old_power = entity_id("switch", "solplanet_OLD_inverter_power")
+    old_schedule_power = entity_id("number", "solplanet_battery_OLD_Pin")
+    assert hass.states.get(old_schedule_power).attributes["max"] == 10000
+
+    # A smaller inverter replaces the old one. Nothing is removed.
+    api.get_inverter_info.return_value = inventory("NEW", 5000)
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    new_power = entity_id("switch", "solplanet_NEW_inverter_power")
+    new_schedule_power = entity_id("number", "solplanet_battery_NEW_Pin")
+    assert hass.states.get(old_power).state == "on"
+
+    for domain, service, data in (
+        ("switch", "turn_off", {"entity_id": old_power}),
+        ("number", "set_value", {"entity_id": old_schedule_power, "value": 2000}),
+    ):
+        with pytest.raises(ServiceValidationError) as exc_info:
+            await hass.services.async_call(domain, service, data, blocking=True)
+        assert exc_info.value.translation_key == "device_not_reported"
+        assert exc_info.value.translation_placeholders == {"serial": "OLD"}
+    api.modbus_write_single_holding_register.assert_not_awaited()
+    api.set_schedule_pin.assert_not_awaited()
+
+    # The replacement is controlled through its own entities, within its own rating.
+    assert hass.states.get(new_schedule_power).attributes["max"] == 5000
+    await hass.services.async_call("switch", "turn_off", {"entity_id": new_power}, blocking=True)
+    api.modbus_write_single_holding_register.assert_awaited_once()
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": new_schedule_power, "value": 2000}, blocking=True
+    )
+    api.set_schedule_pin.assert_awaited_once_with(2000)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
 async def test_manual_device_removal_requires_a_device_the_inventory_does_not_list() -> None:
     """The delete button is allowed only for Solplanet devices the gateway no longer lists."""
     runtime = SolplanetRuntimeData(SimpleNamespace())

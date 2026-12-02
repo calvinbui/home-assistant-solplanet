@@ -17,6 +17,7 @@ from .coordinator import (
     SolplanetConfigEntry,
     SolplanetDataUpdateCoordinator,
     error_detail,
+    validate_gateway_write_target,
     validate_meter_write_target,
 )
 
@@ -100,7 +101,7 @@ def _resolve_targets(
             translation_domain=DOMAIN, translation_key=f"no_valid_{device_type}_targets"
         )
 
-    resolved = []
+    resolved: list[tuple[SolplanetDataUpdateCoordinator, str]] = []
     prefix = f"{device_type}_"
     for device_id in selected:
         device = dr.async_get(hass).async_get(device_id)
@@ -127,6 +128,21 @@ def _resolve_targets(
     return resolved
 
 
+def _resolve_schedule_gateways(
+    hass: HomeAssistant, target: ServiceTarget
+) -> dict[SolplanetDataUpdateCoordinator, str]:
+    """Resolve the gateways whose schedule the targeted batteries share.
+
+    A schedule write addresses the gateway rather than one battery, so it is sent once per
+    gateway. Every targeted battery is checked before one is picked for its gateway: a battery
+    the gateway no longer reports must stop the action, whichever order the targets come in.
+    """
+    targets = _resolve_targets(hass, target, BATTERY_IDENTIFIER)
+    for coordinator, isn in targets:
+        validate_gateway_write_target(coordinator.runtime, isn)
+    return dict(targets)
+
+
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
     """Set up services for Solplanet integration."""
@@ -134,8 +150,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def replace_schedule_day(call: ServiceCall) -> None:
         """Replace every slot for one day in a single schedule write."""
         target = _build_target(call)
-        # Schedule writes address the gateway rather than an individual battery.
-        gateways = dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER))
+        gateways = _resolve_schedule_gateways(hass, target)
 
         try:
             slots = [ScheduleSlot.from_dict(slot_data) for slot_data in call.data["slots"]]
@@ -214,7 +229,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 ) from err
             return {**slots, day: day_slots}
 
-        for coordinator, isn in dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER)).items():
+        for coordinator, isn in _resolve_schedule_gateways(hass, target).items():
             await coordinator.modify_battery_schedule(isn, add_slot)
 
     async def clear_schedule(call: ServiceCall) -> None:
@@ -229,7 +244,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 return {schedule_day: [] for schedule_day in BatterySchedule.DAYS}
             return {**slots, day: []}
 
-        for coordinator, isn in dict(_resolve_targets(hass, target, BATTERY_IDENTIFIER)).items():
+        for coordinator, isn in _resolve_schedule_gateways(hass, target).items():
             await coordinator.modify_battery_schedule(isn, clear_slots)
 
     async def _apply_meter_payload(

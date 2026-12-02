@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -126,6 +126,13 @@ async def test_number_catalog_values_callbacks_and_capabilities() -> None:
     await number.SolplanetNumber(soc_min, "bat-1", coordinator).async_set_native_value(12)
     coordinator.set_battery_config.assert_awaited_with("bat-1", soc_min=12)
 
+    # Commands that carry no serial name the device they were sent through.
+    await schedule_entity.async_set_native_value(2500)
+    coordinator.set_battery_schedule_pin.assert_awaited_once_with("bat-1", 2500)
+    led_brightness = next(item for item in descriptions if item.key.endswith("led_brightness"))
+    await number.SolplanetNumber(led_brightness, "bat-1", coordinator).async_set_native_value(40)
+    coordinator.set_battery_led_brightness.assert_awaited_once_with(40, sn="bat-1")
+
     without_led = FakeCoordinator(integration_data(led_battery=False))
     assert len(number.create_battery_entities_description(without_led, "bat-1")) == 4
 
@@ -178,6 +185,8 @@ async def test_select_options_mapping_selection_and_refresh() -> None:
     coordinator.set_battery_config.assert_awaited_once_with("bat-1", mode=backup)
     await entity.async_select_option("missing")
     coordinator.set_battery_config.assert_awaited_once()
+    await select.SolplanetSelect(led, "bat-1", coordinator).async_select_option("Mint")
+    coordinator.set_battery_led_color_index.assert_awaited_once_with(2, sn="bat-1")
 
     coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["work_modes"]["all"].append(
         SimpleNamespace(name="Peak shaving")
@@ -233,8 +242,14 @@ async def test_switch_catalog_state_actions_setup_and_discovery() -> None:
     assert inverter.is_on is True
     await inverter.async_turn_off(unused=True)
     await inverter.async_turn_on()
-    assert coordinator.set_inverter_power.await_args_list[0].args == (False,)
-    assert coordinator.set_inverter_power.await_args_list[1].args == (True,)
+    # The serial lets the coordinator refuse a switch whose inverter is no longer listed.
+    assert coordinator.set_inverter_power.await_args_list == [
+        call(False, sn="inv-1"),
+        call(True, sn="inv-1"),
+    ]
+    battery_power = switch.SolplanetSwitch(battery_descriptions[0], "bat-1", coordinator)
+    await battery_power.async_turn_off()
+    coordinator.set_battery_power.assert_awaited_once_with(False, sn="bat-1")
 
     with patch.object(inverter, "_get_value_from_coordinator", side_effect=ValueError):
         assert inverter.is_on is None

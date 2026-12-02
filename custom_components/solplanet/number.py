@@ -147,7 +147,7 @@ def create_battery_entities_description(
             native_max_value=100,
             native_step=1,
             native_unit_of_measurement=PERCENTAGE,
-            callback=lambda value: coordinator.set_battery_led_brightness(int(value)),
+            callback=lambda value: coordinator.set_battery_led_brightness(int(value), sn=isn),
         )
         if should_create_entity(coordinator, "number", led_brightness, isn):
             entities.append(led_brightness)

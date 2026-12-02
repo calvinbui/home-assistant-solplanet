@@ -166,7 +166,7 @@ def create_battery_entities_description(
             data_field_path=["led_color_index"],
             # Entity expects a string option; we store int in value and use label for display.
             get_options=_get_led_color_options,
-            callback=lambda option: coordinator.set_battery_led_color_index(int(option.value)),
+            callback=lambda option: coordinator.set_battery_led_color_index(int(option.value), sn=isn),
             data_field_value_mapper=lambda v: _format_led_color_label(int(v)) if v is not None else None,
             attributes_fn=_get_led_color_attributes,
         )
