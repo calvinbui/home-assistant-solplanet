@@ -89,6 +89,45 @@ replace_schedule_day:
           step: 1
           mode: box
 
+replace_time_of_use_day:
+  name: Replace Time Of Use Day
+  description: Replace all periods of one or more days of the Time of use schedule. Other days are not changed. The schedule runs only in Time of use mode.
+  target:
+    entity:
+      integration: solplanet
+      domain: binary_sensor
+  fields:
+    day:
+      name: Day
+      description: Days of the week to replace with the same periods
+      required: true
+      selector:
+        select:
+          multiple: true
+          options:
+            - "Mon"
+            - "Tus"
+            - "Wen"
+            - "Thu"
+            - "Fri"
+            - "Sat"
+            - "Sun"
+    energy_pattern:
+      name: Energy pattern
+      description: Whether the battery or the load has priority.
+      required: true
+      selector:
+        select:
+          options:
+            - "battery_first"
+            - "load_first"
+    periods:
+      name: Periods
+      description: List of 1 to 6 periods that cover the day from 00:00 to 24:00 without a gap, each with start, end, power_w, target_soc and grid_charge, plus grid_charge_power_w when grid_charge is on. The Time of use schedule sensor shows the same fields.
+      required: true
+      selector:
+        object: {}
+
 set_schedule_slots:
   name: Set Schedule Slots
   description: Set a charging/discharging schedule slot for a specific battery

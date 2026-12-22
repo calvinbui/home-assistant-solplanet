@@ -3,6 +3,7 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast, override
 
 from homeassistant.core import callback
@@ -66,9 +67,12 @@ def should_create_entity(
     for path_item in description.data_field_path:
         if value is None:
             return False
-        value = (
-            value.get(path_item) if isinstance(value, abc.Mapping) else getattr(value, str(path_item), None)
-        )
+        if isinstance(value, abc.Mapping):
+            value = value.get(path_item)
+        elif isinstance(value, list):
+            value = value[path_item] if type(path_item) is int and path_item < len(value) else None
+        else:
+            value = getattr(value, str(path_item), None)
     return value is not None
 
 
@@ -128,7 +132,7 @@ class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator]):
                 self._isn,
             )
 
-    def _get_value_from_coordinator(self) -> float | int | str | None:
+    def _get_value_from_coordinator(self) -> float | int | str | datetime | None:
         """Return the value from coordinator data."""
         try:
             data = self.coordinator.data[self.entity_description.data_field_device_type][self._isn][
@@ -166,7 +170,7 @@ class SolplanetEntity(CoordinatorEntity[SolplanetDataUpdateCoordinator]):
         if data is not None and self.entity_description.data_field_value_multiply is not None:
             data = data * self.entity_description.data_field_value_multiply
 
-        return cast(float | int | str | None, data)
+        return cast(float | int | str | datetime | None, data)
 
     @property
     @override

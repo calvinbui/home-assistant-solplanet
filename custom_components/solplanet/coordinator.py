@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from time import monotonic
-from typing import Any, NoReturn, cast, override
+from typing import Any, NoReturn, TypeGuard, cast, override
 
 from aiohttp import ClientResponseError
 from homeassistant.config_entries import ConfigEntry
@@ -31,8 +32,14 @@ from .client import (
     GetInverterInfoItemResponse,
     GetMeterInfoResponse,
     InvalidBatterySocRangeError,
+    RawTimeOfUseDay,
     ScheduleSlot,
+    TimeOfUseDay,
+    TimeOfUseWeek,
     format_battery_config,
+    is_grid_status,
+    is_line_voltages,
+    runs_schedule,
 )
 from .const import (
     BATTERY_IDENTIFIER,
@@ -171,6 +178,16 @@ class SolplanetRuntimeData:
             entry["schedule"] = schedule
         self.coordinator.async_update_listeners()
 
+    def store_time_of_use_day(self, day: str, plan: TimeOfUseDay) -> None:
+        """Store a weekday read back after a write and notify the battery entities.
+
+        Only a plan that is already known is updated, so a partial week is never shown.
+        """
+        for entry in self.data[BATTERY_IDENTIFIER].values():
+            if entry.get("time_of_use"):
+                entry["time_of_use"] = {**entry["time_of_use"], day: plan}
+        self.coordinator.async_update_listeners()
+
     async def async_request_metadata_refresh(self) -> None:
         """Refresh settings and metadata after a write."""
         await self.coordinator.async_request_refresh()
@@ -187,6 +204,26 @@ def _refuse_unreported_device(runtime: SolplanetRuntimeData, sn: str) -> NoRetur
         translation_key="device_not_reported",
         translation_placeholders={"serial": sn},
     )
+
+
+@contextmanager
+def _schedule_write_errors(passthrough: type[HomeAssistantError] = ServiceValidationError) -> Iterator[None]:
+    """Report a failed schedule write as a translated error, keeping errors that already are one."""
+    try:
+        yield
+    except NotImplementedError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="battery_operation_unsupported_v1",
+        ) from err
+    except passthrough:
+        raise
+    except Exception as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="battery_operation_failed",
+            translation_placeholders={"error": error_detail(err)},
+        ) from err
 
 
 def validate_gateway_write_target(runtime: SolplanetRuntimeData, sn: str) -> None:
@@ -613,7 +650,13 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="battery_operation_failed",
                 translation_placeholders={"error": error_detail(err)},
             ) from err
+        was_time_of_use = runs_schedule(
+            self.runtime.data[BATTERY_IDENTIFIER].get(sn, {}).get("info"), "time_of_use"
+        )
         self.runtime.store_battery_info(sn, info)
+        # The plan is only read while its mode runs, so the last one known may be missing or old.
+        if runs_schedule(info, "time_of_use") and not was_time_of_use:
+            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
 
     async def _async_read_back_schedule(self, written: dict[str, Any]) -> dict[str, Any] | None:
         """Return the schedule read straight after a write, if it shows what was written.
@@ -654,7 +697,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         it may raise a Home Assistant error to reject the change before anything is
         written.
         """
-        try:
+        with _schedule_write_errors(HomeAssistantError):
             async with self.runtime.coordinator_lock:
                 validate_gateway_write_target(self.runtime, sn)
                 current = await self.__api.get_schedule()
@@ -678,19 +721,6 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                     }
                 )
             self._publish_schedule_read_back(schedule)
-        except NotImplementedError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_unsupported_v1",
-            ) from err
-        except HomeAssistantError:
-            raise
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
 
     async def replace_battery_schedule_day(
         self,
@@ -701,7 +731,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
         pout: int | None = None,
     ) -> None:
         """Replace one day using a fresh schedule and write the full update once."""
-        try:
+        with _schedule_write_errors():
             async with self.runtime.coordinator_lock:
                 validate_gateway_write_target(self.runtime, sn)
                 current = await self.__api.get_schedule()
@@ -726,25 +756,20 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                     {"slots": new_slots, "Pin": encoded_schedule["Pin"], "Pout": encoded_schedule["Pout"]}
                 )
             self._publish_schedule_read_back(schedule)
-        except NotImplementedError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_unsupported_v1",
-            ) from err
-        except ServiceValidationError:
-            raise
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+
+    async def replace_time_of_use_day(self, sn: str, day: str, plan: RawTimeOfUseDay) -> None:
+        """Replace one weekday of the Time of use plan and publish the verified read-back."""
+        with _schedule_write_errors():
+            async with self.runtime.coordinator_lock:
+                validate_gateway_write_target(self.runtime, sn)
+                written = await self.__api.replace_time_of_use_day(day, plan)
+            self.runtime.store_time_of_use_day(day, written)
 
     async def set_battery_schedule_power(
         self, pin: int | None = None, pout: int | None = None, *, sn: str
     ) -> None:
         """Set battery schedule power settings."""
-        try:
+        with _schedule_write_errors():
             async with self.runtime.coordinator_lock:
                 validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_power(pin, pout)
@@ -752,63 +777,24 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                     {key: value for key, value in (("Pin", pin), ("Pout", pout)) if value is not None}
                 )
             self._publish_schedule_read_back(schedule)
-        except NotImplementedError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_unsupported_v1",
-            ) from err
-        except ServiceValidationError:
-            raise
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
 
     async def set_battery_schedule_pin(self, sn: str, pin: int) -> None:
         """Set battery schedule pin."""
-        try:
+        with _schedule_write_errors():
             async with self.runtime.coordinator_lock:
                 validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_pin(pin)
                 schedule = await self._async_read_back_schedule({"Pin": pin})
             self._publish_schedule_read_back(schedule)
-        except NotImplementedError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_unsupported_v1",
-            ) from err
-        except ServiceValidationError:
-            raise
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
 
     async def set_battery_schedule_pout(self, sn: str, pout: int) -> None:
         """Set battery schedule pout."""
-        try:
+        with _schedule_write_errors():
             async with self.runtime.coordinator_lock:
                 validate_gateway_write_target(self.runtime, sn)
                 await self.__api.set_schedule_pout(pout)
                 schedule = await self._async_read_back_schedule({"Pout": pout})
             self._publish_schedule_read_back(schedule)
-        except NotImplementedError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_unsupported_v1",
-            ) from err
-        except ServiceValidationError:
-            raise
-        except Exception as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="battery_operation_failed",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
 
 
 def _legacy_meter_payload_looks_valid(meter_data: object) -> bool:
@@ -1148,7 +1134,30 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
             updated[battery_id] = entry
 
+        time_of_use = await self._async_get_time_of_use_schedule(updated)
+        for entry in updated.values():
+            if time_of_use is not None:
+                entry["time_of_use"] = time_of_use
+            else:
+                entry.setdefault("time_of_use", {})
+
         self.runtime.data[BATTERY_IDENTIFIER] = updated
+
+    async def _async_get_time_of_use_schedule(
+        self, batteries: dict[str, dict[str, Any]]
+    ) -> TimeOfUseWeek | None:
+        """Return the Time of use plan while a battery uses it, otherwise None.
+
+        The plan costs one request per weekday, so it is only read in Time of use mode. A
+        failed or partial read returns None and the last complete plan stays in place.
+        """
+        if not any(runs_schedule(entry.get("info"), "time_of_use") for entry in batteries.values()):
+            return None
+        try:
+            return await self.api.get_time_of_use_schedule()
+        except Exception as err:
+            _LOGGER.debug("Failed fetching Time of use schedule: %s", err, exc_info=True)
+            return None
 
     async def _async_update_meter_metadata(self, inverter_info: list[GetInverterInfoItemResponse]) -> None:
         """Refresh meter inventory and its power-limit configuration."""
@@ -1358,6 +1367,9 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
         self._grid_status_retry_after: dict[int, float] = {}
         self._grid_status_failures: dict[int, int] = {}
         self._grid_status_unsupported: set[int] = set()
+        self._line_voltages_retry_after: dict[int, float] = {}
+        self._line_voltages_failures: dict[int, int] = {}
+        self._line_voltages_unsupported: set[int] = set()
         super().__init__(
             hass,
             runtime,
@@ -1383,7 +1395,9 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
                     and isinstance(data, GetInverterDataResponse)
                     and self.api.version == "v2"
                 ):
-                    data = await self._async_add_grid_status(data, entry.get("info"))
+                    info = entry.get("info")
+                    data = await self._async_add_grid_status(data, info)
+                    data = await self._async_add_line_voltages(data, info)
                 entry["data"] = data
             except Exception as err:
                 failures[inverter_id] = err
@@ -1402,41 +1416,77 @@ class SolplanetInverterUpdateCoordinator(SolplanetDataUpdateCoordinator):
         self, data: GetInverterDataResponse, info: GetInverterInfoItemResponse | None
     ) -> GetInverterDataResponse:
         """Read grid connection status when V2 JSON omits it."""
-        address = getattr(info, "add", None)
-        if data.grid_sts is not None:
+        status = await self._async_read_modbus_fallback(
+            data.grid_sts,
+            getattr(info, "add", None),
+            self.api.get_grid_status,
+            is_grid_status,
+            self._grid_status_failures,
+            self._grid_status_retry_after,
+            self._grid_status_unsupported,
+        )
+        return data if status is None else replace(data, grid_sts=status)
+
+    async def _async_add_line_voltages(
+        self, data: GetInverterDataResponse, info: GetInverterInfoItemResponse | None
+    ) -> GetInverterDataResponse:
+        """Read line-to-line voltages, which V2 JSON does not report."""
+        voltages = await self._async_read_modbus_fallback(
+            data.vll,
+            getattr(info, "add", None),
+            self.api.get_line_voltages,
+            is_line_voltages,
+            self._line_voltages_failures,
+            self._line_voltages_retry_after,
+            self._line_voltages_unsupported,
+        )
+        return data if voltages is None else replace(data, vll=voltages)
+
+    async def _async_read_modbus_fallback[T](
+        self,
+        reported: object,
+        address: object,
+        read: Callable[[int], Awaitable[object]],
+        is_valid: Callable[[object], TypeGuard[T]],
+        failures: dict[int, int],
+        retry_after: dict[int, float],
+        unsupported: set[int],
+    ) -> T | None:
+        """Read one value over Modbus, or return None when it is reported, unsupported or backed off."""
+        if reported is not None:
             if type(address) is int:
-                self._grid_status_failures.pop(address, None)
-                self._grid_status_retry_after.pop(address, None)
-            return data
+                failures.pop(address, None)
+                retry_after.pop(address, None)
+            return None
 
         if type(address) is not int or not 1 <= address <= 247:
-            return data
+            return None
 
-        if address in self._grid_status_unsupported:
-            return data
+        if address in unsupported:
+            return None
 
-        if monotonic() < self._grid_status_retry_after.get(address, 0):
-            return data
+        if monotonic() < retry_after.get(address, 0):
+            return None
 
         try:
-            status = await self.api.get_grid_status(address)
+            value = await read(address)
         except NotImplementedError:
-            self._grid_status_unsupported.add(address)
-            return data
+            unsupported.add(address)
+            return None
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Failed reading grid connection status at address %s: %s", address, err)
-            status = None
+            _LOGGER.debug("Failed reading %s at address %s: %s", read.__name__, address, err)
+            value = None
 
-        if type(status) is int and status in (0, 1):
-            self._grid_status_failures.pop(address, None)
-            self._grid_status_retry_after.pop(address, None)
-            return replace(data, grid_sts=status)
+        if is_valid(value):
+            failures.pop(address, None)
+            retry_after.pop(address, None)
+            return value
 
-        failures = self._grid_status_failures.get(address, 0) + 1
-        self._grid_status_failures[address] = failures
-        if failures >= MAX_FAILED_UPDATES:
-            self._grid_status_retry_after[address] = monotonic() + FAILED_UPDATE_INTERVAL.total_seconds()
-        return data
+        failed = failures.get(address, 0) + 1
+        failures[address] = failed
+        if failed >= MAX_FAILED_UPDATES:
+            retry_after[address] = monotonic() + FAILED_UPDATE_INTERVAL.total_seconds()
+        return None
 
 
 class SolplanetBatteryUpdateCoordinator(SolplanetDataUpdateCoordinator):

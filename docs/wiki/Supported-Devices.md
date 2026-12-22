@@ -103,7 +103,7 @@ The integration names the meter when it recognises the model the dongle reports.
 - **Systems without a local dongle API.** The integration does not use the Solplanet cloud. If the dongle cannot be reached on your network, or none of the test commands returns data, the system cannot be added.
 - **Batteries, dongle entities, and actions on V1 dongles.** V1 systems get inverter and meter devices only. Battery devices, the dongle device, battery schedule actions, and power-limit actions need a V2 dongle.
 - **Readings from some additional meters.** On some V2 firmware a second meter, such as a PV meter, appears as a device without entities. Power-limit control always applies to the main meter only.
-- **Time of Use schedules.** The integration can select Time of use mode but does not expose the Solplanet app's Time of Use configuration. It manages Custom mode schedule slots instead.
+- **Time of Use schedules.** The integration can select Time of use mode, show the schedule saved in the Solplanet app and replace one or more days of it.
 - **Firmware updates.** The integration does not install inverter, battery, or dongle firmware.
 - **A house-load sensor.** See [Entities and Actions](Entities-and-Actions#meter) for why this is not calculated.
 

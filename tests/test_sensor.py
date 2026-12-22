@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
+from homeassistant.core import is_callback
 
 from custom_components.solplanet import sensor
-from custom_components.solplanet.client import GetInverterDataResponse, GetMeterDataResponse
+from custom_components.solplanet.client import (
+    BatterySchedule,
+    GetInverterDataResponse,
+    GetMeterDataResponse,
+    ScheduleSlot,
+)
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
     INVERTER_IDENTIFIER,
     METER_IDENTIFIER,
 )
-from tests.helpers import FakeCoordinator, FakeEntry, integration_data
+from tests.helpers import TIME_OF_USE_PERIODS, FakeCoordinator, FakeEntry, integration_data
 
 
 def test_sensor_value_mapper_helpers_cover_known_unknown_and_truncation() -> None:
@@ -54,12 +62,12 @@ def test_inverter_catalog_handles_sleeping_and_live_dimensions() -> None:
     """Fixed inverter sensors exist while phase and MPPT sensors follow live dimensions."""
     coordinator = FakeCoordinator()
     live = sensor.create_inverter_entities_description(coordinator, "inv-1")
-    assert len(live) == 11 + 6 + 6 + 6
+    assert len(live) == 13 + 6 + 6 + 6
     assert sum(item.key.startswith("inv-1_mppt_power") for item in live) == 2
 
     coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = None
     sleeping = sensor.create_inverter_entities_description(coordinator, "inv-1")
-    assert len(sleeping) == 17
+    assert len(sleeping) == 19
 
 
 def test_enum_sensors_declare_every_state_they_can_report() -> None:
@@ -155,7 +163,7 @@ def test_meter_catalog_covers_v2_submeter_v1_and_limit_modes() -> None:
         ),
     }
     legacy = sensor.create_meter_entities_description(coordinator, "v1")
-    assert len(legacy) == 8
+    assert len(legacy) == 10
     legacy_by_suffix = {item.unique_id_suffix: item for item in legacy}
     assert (
         sensor.SolplanetSensor(legacy_by_suffix["power_limit_control"], "v1", coordinator)._attr_native_value
@@ -262,7 +270,9 @@ def test_dongle_and_battery_catalog_mappers() -> None:
     )
 
 
-async def _setup_sensor_platform(coordinator, *, inverter_listener: bool = True):
+async def _setup_sensor_platform(
+    coordinator, *, inverter_listener: bool = True, meter_listener: bool = False
+):
     callbacks = []
     added = []
 
@@ -274,6 +284,8 @@ async def _setup_sensor_platform(coordinator, *, inverter_listener: bool = True)
         added.extend(list(entities))
 
     entry = FakeEntry(coordinator)
+    if meter_listener:
+        entry.runtime_data.meter_coordinator = coordinator
     if not inverter_listener:
         entry.runtime_data.inverter_coordinator = None
     with patch.object(sensor, "async_dispatcher_connect", side_effect=connect):
@@ -354,3 +366,299 @@ async def test_dedicated_inverter_listener_can_add_late_dimensions() -> None:
     coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = live
     coordinator.listeners[1]()
     assert len(added) == initial + 12
+
+
+def _descriptions(factory, coordinator, device_id: str, *translation_keys: str) -> list:
+    """Return a device's sensor descriptions that have one of the given translation keys."""
+    return [d for d in factory(coordinator, device_id) if d.translation_key in translation_keys]
+
+
+def _inverter_descriptions(coordinator, *translation_keys: str) -> list:
+    return _descriptions(sensor.create_inverter_entities_description, coordinator, "inv-1", *translation_keys)
+
+
+def _battery_descriptions(coordinator, *translation_keys: str) -> list:
+    return _descriptions(sensor.create_battery_entities_description, coordinator, "bat-1", *translation_keys)
+
+
+def _legacy_meter(data: object) -> FakeCoordinator:
+    """Return a coordinator that also has a legacy meter with the given data."""
+    coordinator = FakeCoordinator()
+    coordinator.data[METER_IDENTIFIER]["legacy"] = {"data": data, "info": {}}
+    return coordinator
+
+
+def _meter_phase_descriptions(coordinator, field: str) -> list:
+    return [
+        d
+        for d in sensor.create_meter_entities_description(coordinator, "legacy")
+        if d.data_field_path[:1] == [field]
+    ]
+
+
+def _values(descriptions: list, device_id: str, coordinator) -> list:
+    return [sensor.SolplanetSensor(d, device_id, coordinator).native_value for d in descriptions]
+
+
+def _at(moment: datetime):
+    """Set the clock that the schedule sensors take today's weekday from."""
+    return patch.object(sensor.dt_util, "now", return_value=moment)
+
+
+_MONDAY_NIGHT = datetime(2026, 11, 30, 23, tzinfo=ZoneInfo("Europe/Ljubljana"))
+_TUESDAY = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "field, raw, expected, unit, device_class",
+    [
+        ("vac_phs", [2352, 2353, 2305], [235.2, 235.3, 230.5], "V", sensor.SensorDeviceClass.VOLTAGE),
+        ("vac_phs", [0, 65535, None], [0, None, None], "V", sensor.SensorDeviceClass.VOLTAGE),
+        ("iac_phs", [28, 25, 32], [2.8, 2.5, 3.2], "A", sensor.SensorDeviceClass.CURRENT),
+        ("iac_phs", [0, 65535, None], [0, None, None], "A", sensor.SensorDeviceClass.CURRENT),
+        ("pac_phs", [-321, 0, 875], [-321, 0, 875], "W", sensor.SensorDeviceClass.POWER),
+        ("pac_phs", [-2147483648, 2147483648, None], [None, None, None], "W", sensor.SensorDeviceClass.POWER),
+    ],
+)
+def test_legacy_meter_phase_values_and_sample_time(field, raw, expected, unit, device_class) -> None:
+    coordinator = _legacy_meter(GetMeterDataResponse(**{field: raw, "tim": "2026-11-03 06:27:48"}))
+    descriptions = _meter_phase_descriptions(coordinator, field)
+    assert [d.data_field_path for d in descriptions] == [[field, phase] for phase in range(3)]
+    for description, value in zip(descriptions, expected, strict=True):
+        entity = sensor.SolplanetSensor(description, "legacy", coordinator)
+        assert entity._attr_native_value == (None if value is None else pytest.approx(value))
+        assert description.native_unit_of_measurement == unit
+        assert description.device_class is device_class
+        assert description.state_class is sensor.SensorStateClass.MEASUREMENT
+        assert not description.entity_registry_enabled_default
+        assert entity.extra_state_attributes == {"meter_sample_time": "2026-11-03 06:27:48"}
+
+    # A phase that the meter does not report is unknown.
+    coordinator.data[METER_IDENTIFIER]["legacy"]["data"] = GetMeterDataResponse(**{field: [1]})
+    assert sensor.SolplanetSensor(descriptions[2], "legacy", coordinator)._attr_native_value is None
+
+
+@pytest.mark.parametrize("data", [None, GetMeterDataResponse(), GetMeterDataResponse(vac_phs=[])])
+def test_legacy_meter_without_phase_data_has_no_placeholder_sensors(data: object) -> None:
+    assert _meter_phase_descriptions(_legacy_meter(data), "vac_phs") == []
+
+
+async def test_meter_listener_discovers_late_phase_values_once() -> None:
+    coordinator = _legacy_meter(None)
+    _entry, _discover, added = await _setup_sensor_platform(coordinator, meter_listener=True)
+    initial = len(added)
+    voltages = [2300, 2310, 2320]
+    for data, expected in (
+        (GetMeterDataResponse(vac_phs=voltages[:1]), 1),
+        (GetMeterDataResponse(vac_phs=voltages), 3),
+        (GetMeterDataResponse(vac_phs=voltages, iac_phs=[0]), 4),
+        (GetMeterDataResponse(vac_phs=voltages, iac_phs=[0, 1, 2], pac_phs=[-10, 0, 10]), 9),
+    ):
+        coordinator.data[METER_IDENTIFIER]["legacy"]["data"] = data
+        # The second update finds nothing new.
+        for _ in range(2):
+            coordinator.listeners[-1]()
+            assert len(added) == initial + expected
+    assert len({e.unique_id for e in added}) == len(added)
+
+
+@pytest.mark.parametrize("raw, expected", [(4992, 49.92), (0, 0), (65535, None), (None, None)])
+def test_legacy_meter_frequency(raw, expected) -> None:
+    coordinator = _legacy_meter(GetMeterDataResponse(meter_general={"fac": raw}))
+    (description,) = _descriptions(
+        sensor.create_meter_entities_description, coordinator, "legacy", "frequency"
+    )
+    entity = sensor.SolplanetSensor(description, "legacy", coordinator)
+    assert entity._attr_native_value == (None if expected is None else pytest.approx(expected))
+    assert description.data_field_path == ["meter_general", "fac"]
+    assert description.native_unit_of_measurement == "Hz"
+    assert not description.entity_registry_enabled_default
+
+
+@pytest.mark.parametrize("value", [None, 123, "", "not a date", "20261303062748", "2026-13-03 06:27:48"])
+def test_invalid_sample_time_remains_unknown(value) -> None:
+    assert sensor._parse_sample_time(value) is None
+
+
+@pytest.mark.parametrize("value", ["20261103062748", "2026-11-03 06:27:48", "2026-11-03T06:27:48+01:00"])
+@pytest.mark.parametrize(
+    "device_type, device_id, factory",
+    [
+        (INVERTER_IDENTIFIER, "inv-1", sensor.create_inverter_entities_description),
+        (BATTERY_IDENTIFIER, "bat-1", sensor.create_battery_entities_description),
+        (METER_IDENTIFIER, "legacy", sensor.create_meter_entities_description),
+    ],
+)
+def test_sample_time_preserves_source_time_with_timezone(value, device_type, device_id, factory) -> None:
+    coordinator = _legacy_meter(GetMeterDataResponse())
+    coordinator.data[device_type][device_id]["data"].tim = value
+    (description,) = _descriptions(factory, coordinator, device_id, "sample_time")
+    with patch.object(sensor.dt_util, "DEFAULT_TIME_ZONE", ZoneInfo("Europe/Ljubljana")):
+        entity = sensor.SolplanetSensor(description, device_id, coordinator)
+        assert entity._attr_native_value == datetime(2026, 11, 3, 5, 27, 48, tzinfo=UTC)
+        entity._attr_native_unit_of_measurement = None
+        entity._unit_of_measurement_translation_key = None
+        assert entity.state == "2026-11-03T05:27:48+00:00"
+    assert description.device_class is sensor.SensorDeviceClass.TIMESTAMP
+    assert not description.entity_registry_enabled_default
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        (0, "No warning"),
+        (30, "Warning cleared"),
+        (175, "Low battery charge"),
+        (177, "Battery connection lost"),
+        (179, "Cloud connection lost"),
+        (999, "Unknown (code: 999)"),
+        (65535, None),
+        (None, None),
+    ],
+)
+def test_inverter_warning_has_readable_message_and_raw_code(code, expected) -> None:
+    coordinator = FakeCoordinator()
+    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].wan = code
+    (description,) = _inverter_descriptions(coordinator, "warning_code")
+    entity = sensor.SolplanetSensor(description, "inv-1", coordinator)
+    assert entity._attr_native_value == expected
+    assert entity.extra_state_attributes == {"code": code}
+    assert description.entity_category is sensor.EntityCategory.DIAGNOSTIC
+    assert description.entity_registry_enabled_default
+
+
+_CUSTOM_SLOTS = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [ScheduleSlot(22, 0, 2, "charge")]}
+_TIME_OF_USE_WEEK = {
+    day: {"energy_pattern": "battery_first", "periods": []} for day in BatterySchedule.DAYS
+} | {"Mon": {"energy_pattern": "load_first", "periods": TIME_OF_USE_PERIODS[1:]}}
+
+
+@pytest.mark.parametrize(
+    "key, data_type, data, mode, other_mode, attributes",
+    [
+        (
+            "custom_schedule_today",
+            "schedule",
+            {"slots": _CUSTOM_SLOTS, "Pin": 3000, "Pout": 12000},
+            4,
+            2,
+            {
+                "periods_today": ["22:00 - 00:00 (charge)"],
+                "weekly_schedule": {
+                    day: [s.human_readable() for s in slots] for day, slots in _CUSTOM_SLOTS.items()
+                },
+                "charging_power_w": 3000,
+                "discharging_power_w": 12000,
+            },
+        ),
+        (
+            "time_of_use_schedule_today",
+            "time_of_use",
+            _TIME_OF_USE_WEEK,
+            5,
+            4,
+            {
+                "energy_pattern": "load_first",
+                "periods_today": TIME_OF_USE_PERIODS[1:],
+                "weekly_schedule": _TIME_OF_USE_WEEK,
+            },
+        ),
+    ],
+)
+def test_schedule_today_shows_the_week_and_is_available_only_in_its_mode(
+    key, data_type, data, mode, other_mode, attributes
+) -> None:
+    coordinator = FakeCoordinator()
+    battery = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    battery[data_type] = data
+    (description,) = _battery_descriptions(coordinator, key)
+    with _at(_MONDAY_NIGHT):
+        entity = sensor.SolplanetSensor(description, "bat-1", coordinator)
+        assert entity.native_value == 1
+        assert entity.entity_category is sensor.EntityCategory.DIAGNOSTIC
+        assert entity.extra_state_attributes == {"day": "Mon"} | attributes
+
+    for battery_type, battery_mode, expected in (
+        (1, mode, True),
+        (1, other_mode, False),
+        (2, mode, False),
+        (None, None, False),
+        (1, mode, True),
+    ):
+        battery["info"].type, battery["info"].mod_r = battery_type, battery_mode
+        assert entity.available is expected
+    coordinator.last_update_success = False
+    assert not entity.available
+    coordinator.last_update_success = True
+    battery["info"] = None
+    assert not entity.available
+
+    with _at(_TUESDAY):
+        assert _values([description], "bat-1", coordinator) == [0]
+        # Before the first complete read there is no schedule to show.
+        battery[data_type] = {}
+        entity = sensor.SolplanetSensor(description, "bat-1", coordinator)
+        assert entity.native_value is None
+        assert entity.extra_state_attributes is None
+
+
+def test_line_voltages_are_shown_only_when_the_inverter_reports_them():
+    coordinator = FakeCoordinator()
+    assert _inverter_descriptions(coordinator, "ac_line_voltage") == []
+
+    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].vll = [3933, 3942, 3950]
+    found = _inverter_descriptions(coordinator, "ac_line_voltage")
+    assert [(d.translation_placeholders, d.key) for d in found] == [
+        ({"phases": phases}, f"inv-1_vll_{i}") for i, phases in enumerate(("RS", "RT", "ST"))
+    ]
+    assert all(d.entity_category is sensor.EntityCategory.DIAGNOSTIC for d in found)
+    assert _values(found, "inv-1", coordinator) == pytest.approx([393.3, 394.2, 395.0])
+    for description in found:
+        assert description.entity_registry_enabled_default
+        assert description.native_unit_of_measurement == "V"
+
+    # A registered sensor stays when the inverter is asleep and reports nothing.
+    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = None
+    assert _inverter_descriptions(coordinator, "ac_line_voltage") == []
+    coordinator.entity_registry.register("sensor", "solplanet_inv-1_vll_1")
+    assert [d.key for d in _inverter_descriptions(coordinator, "ac_line_voltage")] == ["inv-1_vll_1"]
+    assert _values(found[1:2], "inv-1", coordinator) == [None]
+
+
+def test_battery_power_limits_are_shown_only_when_the_battery_reports_them():
+    coordinator = FakeCoordinator()
+    keys = ("max_charge_power", "max_discharge_power")
+    assert _battery_descriptions(coordinator, *keys) == []
+
+    info = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["info"]
+    info.charge_max_p, info.discharge_max_p = 3000, 12000
+    found = _battery_descriptions(coordinator, *keys)
+    assert [d.translation_key for d in found] == list(keys)
+    assert _values(found, "bat-1", coordinator) == [3000, 12000]
+    assert all(d.entity_category is sensor.EntityCategory.DIAGNOSTIC for d in found)
+
+
+async def test_schedule_today_rolls_over_at_local_midnight_and_removes_listener(hass):
+    coordinator = FakeCoordinator()
+    for key in ("custom_schedule_today", "time_of_use_schedule_today", "sample_time"):
+        (description,) = _battery_descriptions(coordinator, key)
+        entity = sensor.SolplanetSensor(description, "bat-1", coordinator)
+        entity.hass = hass
+        remove = Mock()
+        with (
+            patch.object(sensor.SolplanetEntity, "async_added_to_hass", new=AsyncMock()),
+            patch.object(sensor, "async_track_time_change", return_value=remove) as track,
+            patch.object(entity, "async_on_remove") as on_remove,
+            patch.object(entity, "async_write_ha_state") as write,
+        ):
+            await entity.async_added_to_hass()
+            if key != "sample_time":
+                on_remove.assert_called_once_with(remove)
+                assert track.call_args.kwargs == {"hour": 0, "minute": 0, "second": 0}
+                assert is_callback(track.call_args.args[1])
+                with _at(_TUESDAY):
+                    track.call_args.args[1](_TUESDAY)
+                assert entity.native_value is None
+                write.assert_called_once()
+            else:
+                track.assert_not_called()

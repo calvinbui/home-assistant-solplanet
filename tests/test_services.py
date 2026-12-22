@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import probatio
 import pytest
@@ -16,7 +16,7 @@ from custom_components.solplanet.client import BatterySchedule, BatteryWorkModes
 from custom_components.solplanet.const import (
     DOMAIN,
 )
-from tests.helpers import FakeCoordinator
+from tests.helpers import TIME_OF_USE_PERIODS, TIME_OF_USE_RAW_PERIODS, FakeCoordinator
 
 
 class FakeServiceRegistry:
@@ -92,6 +92,7 @@ async def _setup_services(coordinator: FakeCoordinator | object | None = None):
     assert set(registry.handlers) == {
         "set_schedule_slots",
         "replace_schedule_day",
+        "replace_time_of_use_day",
         "set_battery_config",
         "clear_schedule",
         "set_meter_limit_power",
@@ -101,6 +102,9 @@ async def _setup_services(coordinator: FakeCoordinator | object | None = None):
         "set_compatibility_meter_power_limit",
     }
     return hass, registry, coordinator
+
+
+_TIME_OF_USE_FIELDS = {"day": ["Tus"], "energy_pattern": "battery_first", "periods": TIME_OF_USE_PERIODS}
 
 
 def _schedule_call(**overrides):
@@ -123,6 +127,7 @@ def _schedule_call(**overrides):
         ("clear_schedule", "battery", "modify_battery_schedule", {"day": "Mon"}),
         ("set_schedule_slots", "battery", "modify_battery_schedule", _schedule_call().data),
         ("replace_schedule_day", "battery", "replace_battery_schedule_day", {"day": "Mon", "slots": []}),
+        ("replace_time_of_use_day", "battery", "replace_time_of_use_day", _TIME_OF_USE_FIELDS),
         ("disable_meter_power_limit", "meter", "set_meter_power_limit", {}),
     ],
 )
@@ -195,6 +200,7 @@ async def test_append_targets_the_shared_schedule_only_once() -> None:
         ("set_schedule_slots", "modify_battery_schedule", _schedule_call().data),
         ("clear_schedule", "modify_battery_schedule", {"day": "Mon"}),
         ("replace_schedule_day", "replace_battery_schedule_day", {"day": "Mon", "slots": []}),
+        ("replace_time_of_use_day", "replace_time_of_use_day", _TIME_OF_USE_FIELDS),
     ],
 )
 @pytest.mark.parametrize(
@@ -289,6 +295,83 @@ async def test_replace_schedule_day_validates_and_forwards_slots_and_power() -> 
         pin=2500,
         pout=3000,
     )
+
+
+async def test_replace_time_of_use_day_encodes_the_readable_periods_and_forwards_them() -> None:
+    _hass, registry, coordinator = await _setup_services()
+
+    await registry.handlers["replace_time_of_use_day"](
+        _call(device_id="battery-device", **_TIME_OF_USE_FIELDS)
+    )
+
+    plan = {"plan": TIME_OF_USE_RAW_PERIODS, "mode": 1}
+    coordinator.replace_time_of_use_day.assert_awaited_once_with("bat-1", "Tus", plan)
+
+    # Several days get the same periods, one verified write per day.
+    coordinator.replace_time_of_use_day.reset_mock()
+    await registry.handlers["replace_time_of_use_day"](
+        _call(device_id="battery-device", **(_TIME_OF_USE_FIELDS | {"day": ["Sat", "Sun"]}))
+    )
+    assert coordinator.replace_time_of_use_day.await_args_list == [
+        call("bat-1", "Sat", plan),
+        call("bat-1", "Sun", plan),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("period", "field", "error"),
+    [
+        (0, "end", "invalid_schedule"),
+        (1, "power_w", "target_exceeds_rated_power"),
+        (0, "grid_charge_power_w", "target_exceeds_rated_power"),
+    ],
+)
+async def test_replace_time_of_use_day_writes_nothing_when_the_day_is_refused(
+    period: int, field: str, error: str
+) -> None:
+    """A gap in the day and a power above the inverter rating are both caught before the write."""
+    _hass, registry, coordinator = await _setup_services()
+    coordinator.get_max_inverter_rate_w = Mock(return_value=2000)
+    periods = [dict(item) for item in TIME_OF_USE_PERIODS]
+    periods[period][field] = "06:00" if field == "end" else 2001
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await registry.handlers["replace_time_of_use_day"](
+            _call(device_id="battery-device", **(_TIME_OF_USE_FIELDS | {"periods": periods}))
+        )
+
+    assert exc_info.value.translation_key == error
+    coordinator.replace_time_of_use_day.assert_not_awaited()
+
+
+async def test_replace_time_of_use_day_schema_accepts_sensor_periods_and_rejects_unsafe_values() -> None:
+    _hass, registry, _coordinator = await _setup_services()
+    schema = registry.schemas["replace_time_of_use_day"]
+    assert schema(_TIME_OF_USE_FIELDS) == _TIME_OF_USE_FIELDS
+    assert schema(_TIME_OF_USE_FIELDS | {"day": "Tus"}) == _TIME_OF_USE_FIELDS
+
+    for field, value in (
+        ("start", "7:00"),
+        ("start", "24:00"),
+        ("end", "24:30"),
+        ("power_w", -1),
+        ("power_w", 1000.5),
+        ("target_soc", 101),
+        ("grid_charge", "yes"),
+        ("grid_charge_power_w", -1),
+        ("unknown", 1),
+    ):
+        periods = [TIME_OF_USE_PERIODS[0] | {field: value}, TIME_OF_USE_PERIODS[1]]
+        with pytest.raises(probatio.Invalid):
+            schema(_TIME_OF_USE_FIELDS | {"periods": periods})
+    for field, value in (
+        ("day", "Tue"),
+        ("day", []),
+        ("day", ["Mon", "Tue"]),
+        ("energy_pattern", "grid_first"),
+    ):
+        with pytest.raises(probatio.Invalid):
+            schema(_TIME_OF_USE_FIELDS | {field: value})
 
 
 @pytest.mark.parametrize("power_field", ["pin", "pout"])

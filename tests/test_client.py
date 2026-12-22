@@ -35,9 +35,11 @@ from custom_components.solplanet.client import (
     SolplanetApiV1,
     SolplanetApiV2,
     SolplanetClient,
+    TimeOfUseSchedule,
     format_battery_config,
 )
 from custom_components.solplanet.modbus import DataType, ModbusRtuFrameGenerator
+from tests.helpers import TIME_OF_USE_PERIODS, TIME_OF_USE_RAW_PERIODS
 
 
 class _Response:
@@ -398,7 +400,9 @@ def test_schedule_slot_conversion_and_display() -> None:
     }
     assert slot.human_readable() == "22:30 - 00:30 (discharge)"
     assert slot.human_readable("{mode}: {start}/{end}") == "discharge: 22:30/00:30"
-    slot.validate_duration()
+    with pytest.raises(ValueError, match="crosses midnight"):
+        slot.validate_duration()
+    ScheduleSlot(22, 0, 2, "discharge").validate_duration()
 
 
 def test_schedule_slot_to_raw_rejects_invalid_minute() -> None:
@@ -591,6 +595,131 @@ async def test_v2_get_schedule() -> None:
     assert result["slots"]["Mon"] == [slot]
     assert result["Pin"] == 0
     assert result["Pout"] == 0
+
+
+async def test_v2_battery_info_keeps_the_power_limits_some_firmware_reports() -> None:
+    client = MagicMock()
+    client.get = AsyncMock(
+        return_value={"type": 1, "mod_r": 5, "charge_max_p": 3000, "discharge_max_p": 12000}
+    )
+    info = await SolplanetApiV2(client).get_battery_info("BAT")
+    assert (info.charge_max_p, info.discharge_max_p) == (3000, 12000)
+
+    client.get.return_value = {"type": 1, "mod_r": 5}
+    info = await SolplanetApiV2(client).get_battery_info("BAT")
+    assert (info.charge_max_p, info.discharge_max_p) == (None, None)
+
+
+async def test_v2_get_time_of_use_schedule() -> None:
+    """Every weekday is requested by number and decoded into readable periods."""
+    replies = {
+        f"getchargeplan.cgi?date={number}": {
+            "plan": TIME_OF_USE_RAW_PERIODS,
+            "mode": 1 if number < 7 else 3,
+            "date": number,
+        }
+        for number in range(1, 8)
+    }
+    client = MagicMock()
+    client.get = AsyncMock(side_effect=lambda endpoint: replies[endpoint])
+
+    week = await SolplanetApiV2(client).get_time_of_use_schedule()
+
+    assert week is not None
+    assert list(week) == BatterySchedule.DAYS
+    assert week["Mon"] == {"energy_pattern": "battery_first", "periods": TIME_OF_USE_PERIODS}
+    # An energy pattern without a known name stays visible as its code.
+    assert week["Sun"]["energy_pattern"] == 3
+
+    # A weekday that is not returned as a plan ends the read: a partial week is never shown.
+    replies["getchargeplan.cgi?date=3"] = {"dat": "err"}
+    client.get.reset_mock()
+    assert await SolplanetApiV2(client).get_time_of_use_schedule() is None
+    assert client.get.await_count == 3
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        {"dat": "err"},
+        {"plan": ["07:00"]},
+        {"plan": [{"s": 7, "e": "14:00", "p": 0, "o": 45, "g": 0}]},
+        {"plan": [{"s": "07:00", "e": "14:00", "p": "0", "o": 45, "g": 0}]},
+        {"plan": [{"s": "07:00", "e": "14:00", "p": 0, "o": 45, "g": True}]},
+    ],
+)
+def test_time_of_use_day_that_is_not_a_plan_is_rejected(raw: object) -> None:
+    assert TimeOfUseSchedule.decode_day(raw) is None
+
+
+_TIME_OF_USE_DAY = {"plan": TIME_OF_USE_RAW_PERIODS, "mode": 2}
+
+
+def test_time_of_use_period_without_grid_charging_has_no_grid_charging_power() -> None:
+    """A power the gateway echoes for a period without grid charging does not fail the read-back."""
+    echoed = [TIME_OF_USE_RAW_PERIODS[0], TIME_OF_USE_RAW_PERIODS[1] | {"gp": 0}]
+    assert TimeOfUseSchedule.decode_day({"plan": echoed, "mode": 2}) == TimeOfUseSchedule.decode_day(
+        _TIME_OF_USE_DAY
+    )
+
+
+def test_time_of_use_day_encodes_back_to_what_the_gateway_sent() -> None:
+    decoded = TimeOfUseSchedule.decode_day(_TIME_OF_USE_DAY)
+    assert decoded is not None
+    assert TimeOfUseSchedule.encode_day(decoded["periods"], decoded["energy_pattern"]) == _TIME_OF_USE_DAY
+
+
+def _period(start: str, end: str, **fields: object) -> dict[str, object]:
+    return {"start": start, "end": end, "power_w": 0, "target_soc": 45, "grid_charge": False} | fields
+
+
+@pytest.mark.parametrize(
+    ("periods", "error"),
+    [
+        ([], "1 to 6 periods"),
+        ([_period(f"{hour:02d}:00", f"{hour + 1:02d}:00") for hour in range(7)], "1 to 6 periods"),
+        ([_period("01:00", "24:00")], "must start at 00:00"),
+        ([_period("00:00", "07:00"), _period("08:00", "24:00")], "must start at 07:00"),
+        ([_period("00:00", "07:00"), _period("07:00", "07:00")], "must end after it starts"),
+        ([_period("00:00", "23:00")], "must end at 24:00"),
+        ([_period("00:00", "24:00", grid_charge=True)], "needs a grid charging power"),
+        ([_period("00:00", "24:00", grid_charge=True, grid_charge_power_w=None)], "needs a grid charging"),
+    ],
+)
+def test_time_of_use_day_that_does_not_cover_the_day_is_not_encoded(periods: list, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        TimeOfUseSchedule.encode_day(periods, "battery_first")
+
+
+async def test_v2_replace_time_of_use_day_writes_one_weekday_and_verifies_it() -> None:
+    client = MagicMock()
+    client.post = AsyncMock(return_value={"dat": "ok"})
+    client.get = AsyncMock(return_value={**_TIME_OF_USE_DAY, "date": 2})
+    api = SolplanetApiV2(client)
+
+    with patch("custom_components.solplanet.client.asyncio.sleep", new=AsyncMock()) as sleep:
+        written = await api.replace_time_of_use_day("Tus", _TIME_OF_USE_DAY)
+
+        assert written == TimeOfUseSchedule.decode_day(_TIME_OF_USE_DAY)
+        client.post.assert_awaited_once_with(
+            "setting.cgi", SetScheduleRequest(value={**_TIME_OF_USE_DAY, "date": 2}, action="setchargeplan")
+        )
+        sleep.assert_awaited_once_with(BATTERY_CONFIG_VERIFY_DELAY)
+        client.get.assert_awaited_once_with("getchargeplan.cgi?date=2")
+
+        # A read-back that shows another plan, or no plan, means the write did not apply.
+        for read_back in ({**_TIME_OF_USE_DAY, "mode": 1}, {"dat": "err"}):
+            client.get.return_value = read_back
+            with pytest.raises(RuntimeError, match="does not show the written Time of use plan"):
+                await api.replace_time_of_use_day("Tus", _TIME_OF_USE_DAY)
+
+        # A rejected write is not read back.
+        client.get.reset_mock()
+        client.post.return_value = {"dat": "err"}
+        with pytest.raises(RuntimeError, match="Schedule update failed"):
+            await api.replace_time_of_use_day("Tus", _TIME_OF_USE_DAY)
+        client.get.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -788,6 +917,47 @@ async def test_get_grid_status_reports_unsupported_register(code: int) -> None:
         await api.get_grid_status(7)
 
 
+async def test_get_line_voltages_reads_three_input_registers() -> None:
+    """One function-04 request returns RS, RT and ST in 0.1 V."""
+    payload = b"\x03\x04\x06" + b"".join(value.to_bytes(2, "big") for value in (3933, 3942, 3950))
+    session = _Session(_Response(json.dumps({"data": _crc_frame(payload)}).encode()))
+    api = SolplanetApiV2(SolplanetClient("dongle.local", session))
+    assert await api.get_line_voltages(3) == [3933, 3942, 3950]
+    assert len(session.calls) == 1
+    assert session.calls[0][2]["json"]["data"].startswith("030405540003")
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        ([3933, 3942, 3950], [3933, 3942, 3950]),
+        ([0, 0, 0], [0, 0, 0]),
+        ([3933, 3942], None),
+        ([3933, 3942, 3950, 0], None),
+        ([3933, 65535, 3950], None),
+        ([3933, True, 3950], None),
+        (3933, None),
+        (None, None),
+        ({"exception_code": 4}, None),
+    ],
+)
+async def test_get_line_voltages_validates_response(response: object, expected: list[int] | None) -> None:
+    api = SolplanetApiV2(MagicMock())
+    api.modbus_read_input_registers = AsyncMock(return_value=response)
+    assert await api.get_line_voltages(7) == expected
+    api.modbus_read_input_registers.assert_awaited_once_with(
+        data_type=DataType.U16, device_address=7, register_address=31365, register_count=3
+    )
+
+
+@pytest.mark.parametrize("code", [1, 2])
+async def test_get_line_voltages_reports_unsupported_registers(code: int) -> None:
+    api = SolplanetApiV2(MagicMock())
+    api.modbus_read_input_registers = AsyncMock(return_value={"exception_code": code})
+    with pytest.raises(NotImplementedError, match="Line voltage"):
+        await api.get_line_voltages(7)
+
+
 async def test_grid_status_deadline_cancels_request_and_releases_shared_queue() -> None:
     client = MagicMock()
     started = asyncio.Event()
@@ -817,7 +987,7 @@ async def test_grid_status_deadline_cancels_request_and_releases_shared_queue() 
         deadline.reschedule(asyncio.get_running_loop().time())
         with pytest.raises(TimeoutError):
             await task
-    timeout.assert_called_once_with(3)
+    timeout.assert_called_once_with(8)
     assert cancelled.is_set()
     assert not queue.locked()
     client.post.assert_awaited_once()
