@@ -11,9 +11,12 @@ from .client import (
     GetInverterInfoResponse,
     GetMeterDataResponse,
     GetMeterInfoResponse,
+    RawTimeOfUseDay,
     SolplanetApiV1,
     SolplanetApiV2,
     SolplanetClient,
+    TimeOfUseDay,
+    TimeOfUseWeek,
 )
 from .modbus import DataType, ModbusResponse
 
@@ -205,6 +208,22 @@ class SolplanetApiAdapter:
         """
         return await self._v2_api().get_schedule()
 
+    async def get_time_of_use_schedule(self) -> TimeOfUseWeek | None:
+        """Get the Time of use plan of every weekday.
+
+        Raises:
+            NotImplementedError: If battery operations are not supported (V1 protocol)
+        """
+        return await self._v2_api().get_time_of_use_schedule()
+
+    async def replace_time_of_use_day(self, day: str, plan: RawTimeOfUseDay) -> TimeOfUseDay:
+        """Write one weekday's Time of use plan and return it as read back.
+
+        Raises:
+            NotImplementedError: If battery operations are not supported (V1 protocol)
+        """
+        return await self._v2_api().replace_time_of_use_day(day, plan)
+
     async def set_schedule_power(self, pin: int | None = None, pout: int | None = None) -> None:
         """Set battery schedule power configuration.
 
@@ -240,6 +259,10 @@ class SolplanetApiAdapter:
     async def get_grid_status(self, device_address: int) -> int | None:
         """Fetch V2 inverter grid connection status."""
         return await self._v2_api().get_grid_status(device_address)
+
+    async def get_line_voltages(self, device_address: int) -> list[int] | None:
+        """Fetch V2 inverter line-to-line voltages RS, RT and ST in 0.1 V."""
+        return await self._v2_api().get_line_voltages(device_address)
 
     # ========================================================================
     # Modbus methods (delegated to underlying API)
