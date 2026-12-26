@@ -581,7 +581,7 @@ class GetInverterDataResponse:
         sac: Total apparent power in VA
         qac: Total reactive power in VAr
         eto: Total energy production in 0.1 kWh # codespell:ignore eto
-        etd: Today's energy production in 0.1 kWh
+        etd: Today's net AC energy in 0.1 kWh, negative when more was drawn than produced
         hto: Total working hours in h
         pf: Power factor in 0.01
         wan: Warning code

@@ -65,7 +65,7 @@ Use the main meter entities. Do not use a discovered sub-meter unless it genuine
 4. Set **Power measurement** to **PV power** from the battery device on a hybrid system. On a solar-only inverter without a battery device, use **Power** from the inverter device. This is required for the live `/energy/now` view.
 5. Save the configuration.
 
-For a hybrid inverter, total inverter output can include energy discharged from the battery. Using that value as solar production can count stored energy as new solar energy. Compare your chosen entity with the Solplanet app over a full day before relying on it.
+For a hybrid inverter, total inverter output can include energy discharged from the battery. Using that value as solar production can count stored energy as new solar energy. **Energy produced today** and **Energy produced total** are also net values on a hybrid: they fall while the inverter draws energy from the AC side, for example to charge the battery from the grid, and can be negative. Compare your chosen entity with the Solplanet app over a full day before relying on it.
 
 If you have a separate solar inverter that is not monitored by this integration, use the production entity from that inverter instead.
 
@@ -106,6 +106,8 @@ Use a total energy entity when one is available. Daily entities such as **E-grid
 - Compare grid import and export with your electricity meter or retailer data.
 - Check the CT clamp and meter installation if import and export appear reversed.
 - Remember that loads outside the Solplanet meter's measurement point will not be included.
+- Earlier releases did not record **Energy produced today** correctly when it fell or went below zero. Updating does not correct statistics that are already recorded, and the day you update can count that day's value twice.
+- **Energy produced today** keeps its last value for up to an hour when the inverter's replies do not show which day they belong to. If that happens just before midnight, the change in that time is never added to that day's statistics. **Energy produced total** is not affected.
 
 Home Assistant calculates the energy-flow diagram from the sources you add. Our integration does not provide a separate house-load energy entity.
 

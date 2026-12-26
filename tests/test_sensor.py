@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from homeassistant.util import dt as dt_util
 
 from custom_components.solplanet import sensor
 from custom_components.solplanet.client import GetInverterDataResponse, GetMeterDataResponse
@@ -60,6 +62,210 @@ def test_inverter_catalog_handles_sleeping_and_live_dimensions() -> None:
     coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = None
     sleeping = sensor.create_inverter_entities_description(coordinator, "inv-1")
     assert len(sleeping) == 17
+
+
+def _energy_today_sensor(coordinator: FakeCoordinator) -> sensor.SolplanetSensor:
+    """Create the inverter's daily energy sensor."""
+    description = next(
+        item
+        for item in sensor.create_inverter_entities_description(coordinator, "inv-1")
+        if item.key == "inv-1_etd"
+    )
+    return sensor.SolplanetSensor(description, "inv-1", coordinator)
+
+
+def _replay_energy_today(
+    readings: list[tuple[str, str | None, int | None]],
+) -> list[tuple[float | None, str | None]]:
+    """Return the value and last_reset day after each (Home Assistant time, tim, etd) reading."""
+    coordinator = FakeCoordinator()
+    entity = None
+    results = []
+    for now, tim, etd in readings:
+        coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = GetInverterDataResponse(tim=tim, etd=etd)
+        local_now = datetime.fromisoformat(now).replace(tzinfo=dt_util.get_default_time_zone())
+        with patch.object(sensor.dt_util, "now", return_value=local_now):
+            if entity is None:
+                entity = _energy_today_sensor(coordinator)
+            else:
+                entity._set_native_value()
+        if entity.last_reset is not None:
+            assert entity.last_reset == dt_util.start_of_local_day(entity.last_reset)
+        results.append(
+            (
+                None if entity.native_value is None else round(entity.native_value, 1),
+                entity.last_reset and entity.last_reset.date().isoformat(),
+            )
+        )
+    return results
+
+
+def test_energy_today_is_a_net_total_that_resets_with_the_inverter_day() -> None:
+    """Falling and negative values are kept, and the cycle restarts with the inverter's own day."""
+    assert _energy_today_sensor(FakeCoordinator()).state_class is sensor.SensorStateClass.TOTAL
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T20:40:00", "20261226204000", 154),
+            ("2026-12-26T20:41:00", "20261226204100", 153),
+            ("2026-12-26T23:59:59", "20261226235946", -197),
+            # The inverter repeats its last reading for a while after midnight.
+            ("2026-12-27T00:00:10", "20261226235946", -197),
+            ("2026-12-27T00:00:19", "20261227000016", 0),
+            ("2026-12-27T02:40:00", "20261227024000", -1),
+        ]
+    ) == [
+        (15.4, "2026-12-26"),
+        (15.3, "2026-12-26"),
+        (-19.7, "2026-12-26"),
+        (-19.7, "2026-12-26"),
+        (0.0, "2026-12-27"),
+        (-0.1, "2026-12-27"),
+    ]
+
+
+def test_energy_today_reset_follows_an_inverter_clock_that_runs_fast() -> None:
+    """The cycle restarts with the counter even when Home Assistant is still on the day before."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T23:55:00", "20261226235900", 106),
+            ("2026-12-26T23:56:30", "20261227000030", 0),
+        ]
+    ) == [(10.6, "2026-12-26"), (0.0, "2026-12-27")]
+
+
+UNUSABLE_TIMES = [
+    None,
+    "",
+    "bad",
+    "20261399000000",
+    "20261227999999",
+    "20261227bad",
+    "202612270000160",
+    "20000101000000",
+    "20991231000000",
+]
+
+
+@pytest.mark.parametrize("tim", UNUSABLE_TIMES)
+def test_energy_today_holds_a_reading_without_a_usable_day_across_the_reset(tim: str | None) -> None:
+    """A reading that may be from either side of the reset is not used until the day is known."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T23:59:46", "20261226235946", 106),
+            ("2026-12-27T00:00:05", tim, 106),
+            ("2026-12-27T00:00:16", tim, 0),
+            ("2026-12-27T00:00:29", "20261227000029", 1),
+        ]
+    ) == [
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (0.1, "2026-12-27"),
+    ]
+
+
+def test_energy_today_never_returns_to_a_reading_from_the_day_before() -> None:
+    """A repeated reply from before the reset does not replace today's value, however long it lasts."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T23:59:46", "20261226235946", 106),
+            ("2026-12-27T00:00:29", "20261227000029", 1),
+            ("2026-12-27T00:00:40", "20261226235946", 106),
+            ("2026-12-27T01:30:00", "20261226235946", 106),
+            ("2026-12-27T08:00:00", "20261226235946", 106),
+            ("2026-12-27T08:01:00", "20261227080100", 3),
+        ]
+    ) == [
+        (10.6, "2026-12-26"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.3, "2026-12-27"),
+    ]
+
+
+def test_energy_today_keeps_the_home_assistant_day_over_an_older_reading() -> None:
+    """A reading from the day before is not used after a start without an inverter day either."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-27T00:00:20", None, 0),
+            ("2026-12-27T00:00:30", "20261226235946", 106),
+            ("2026-12-27T00:01:00", "20261227000100", 1),
+        ]
+    ) == [(0.0, "2026-12-27"), (0.0, "2026-12-27"), (0.1, "2026-12-27")]
+
+
+def test_energy_today_ignores_a_reading_dated_a_day_ahead() -> None:
+    """A valid time that is a day ahead does not start tomorrow's cycle, today or at midnight."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T11:59:00", "20261226115900", 105),
+            ("2026-12-26T12:00:00", "20261227120000", 106),
+            ("2026-12-26T13:02:00", "20261226130200", 112),
+            ("2026-12-27T00:00:19", "20261227000016", 0),
+        ]
+    ) == [(10.5, "2026-12-26"), (10.5, "2026-12-26"), (11.2, "2026-12-26"), (0.0, "2026-12-27")]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("2026-12-26T17:00:00", "2026-12-26T17:00:30"), ("2026-12-27T10:00:00", "2026-12-27T10:00:30")],
+)
+def test_energy_today_follows_an_inverter_clock_in_another_time_zone(before: str, after: str) -> None:
+    """The cycle restarts with the counter when the inverter is hours ahead of or behind the time."""
+    assert _replay_energy_today([(before, "20261226235959", 106), (after, "20261227000029", 0)]) == [
+        (10.6, "2026-12-26"),
+        (0.0, "2026-12-27"),
+    ]
+
+
+@pytest.mark.parametrize("tim", UNUSABLE_TIMES)
+def test_energy_today_does_not_reset_early_on_an_unusable_time(tim: str | None) -> None:
+    """A malformed time that starts with tomorrow's date does not start tomorrow's cycle."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T12:00:00", "20261226120000", 106),
+            ("2026-12-26T12:01:00", tim, 107),
+            ("2026-12-26T12:02:00", "20261226120200", 108),
+        ]
+    ) == [(10.6, "2026-12-26"), (10.6, "2026-12-26"), (10.8, "2026-12-26")]
+
+
+def test_energy_today_does_not_freeze_when_the_inverter_day_stays_missing() -> None:
+    """After an hour the Home Assistant day is used until the inverter reports its day again."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T23:50:00", "20261226235000", 106),
+            ("2026-12-26T23:55:00", None, 106),
+            ("2026-12-27T00:54:00", None, 3),
+            ("2026-12-27T00:55:00", None, 4),
+            ("2026-12-27T00:56:00", None, 5),
+            ("2026-12-27T00:57:00", "20261227005700", 6),
+            # A usable day starts the hour again.
+            ("2026-12-27T00:58:00", None, 7),
+        ]
+    ) == [
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (0.4, "2026-12-27"),
+        (0.5, "2026-12-27"),
+        (0.6, "2026-12-27"),
+        (0.6, "2026-12-27"),
+    ]
+
+
+def test_energy_today_uses_the_home_assistant_day_without_an_inverter_day() -> None:
+    """An inverter that never reports its time still resets daily, and starts no cycle while asleep."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T05:00:00", None, None),
+            ("2026-12-26T12:00:00", None, 50),
+            ("2026-12-27T05:00:00", None, None),
+            ("2026-12-27T06:00:00", None, 1),
+        ]
+    ) == [(None, None), (5.0, "2026-12-26"), (None, "2026-12-26"), (0.1, "2026-12-27")]
 
 
 def test_enum_sensors_declare_every_state_they_can_report() -> None:
