@@ -3,7 +3,8 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, override
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -28,6 +29,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import SolplanetConfigEntry
 from .client import GetInverterDataResponse
@@ -55,11 +57,33 @@ from .entity import SolplanetEntity, SolplanetEntityDescription, get_entity_uniq
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
+# How long a daily counter keeps its last value while the day of its readings is not known.
+INVERTER_DAY_TIMEOUT = timedelta(hours=1)
+# How far ahead of Home Assistant an inverter's clock can be. Daily counters reset on the inverter's
+# clock, so one set to another time zone has to be followed, but not one that is a day ahead.
+INVERTER_CLOCK_MAX_AHEAD = timedelta(hours=12)
 
 
 @dataclass(frozen=True, kw_only=True)
 class SolplanetSensorEntityDescription(SolplanetEntityDescription, SensorEntityDescription):
     """Describe Solplanet sensor entity."""
+
+    resets_daily: bool = False
+
+
+def _inverter_day(data: GetInverterDataResponse) -> date | None:
+    """Return the day an inverter reading was taken, or None if its clock is not usable."""
+    tim = str(data.tim)
+    if len(tim) != 14:
+        return None
+    try:
+        taken = datetime.strptime(tim, "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    now = dt_util.now().replace(tzinfo=None)
+    if taken.date() < now.date() - timedelta(days=1) or taken > now + INVERTER_CLOCK_MAX_AHEAD:
+        return None
+    return taken.date()
 
 
 class SolplanetSensor(SolplanetEntity, SensorEntity):
@@ -67,6 +91,8 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
 
     entity_description: SolplanetSensorEntityDescription
     _attr_native_value: float | int | str | None
+    _has_inverter_day = False
+    _inverter_day_missing_since: datetime | None = None
 
     def __init__(
         self,
@@ -76,6 +102,49 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(description=description, isn=isn, coordinator=coordinator)
+
+    @override
+    def _set_native_value(self) -> None:
+        previous = self._attr_native_value if self.last_reset is not None else None
+        super()._set_native_value()
+        if (
+            self.entity_description.resets_daily
+            and self._attr_native_value is not None
+            and not self._update_last_reset()
+        ):
+            self._attr_native_value = previous
+
+    def _update_last_reset(self) -> bool:
+        """Start a new statistics cycle on a new day, and return whether the reading can be used.
+
+        The day comes from the same reply as the counter, so the two change together. Moving
+        last_reset late, or back again, would count a day's energy wrongly, so it only moves
+        forward. A reading from before last_reset is never used. One without a usable day may be
+        from either side of the reset, so it is not used either, until INVERTER_DAY_TIMEOUT has
+        passed. Home Assistant's own day is used from then on, and for an inverter that has never
+        reported a usable day.
+
+        If the last readings of a day are not used, their change is missing from the statistics.
+        """
+        now = dt_util.now()
+        day = _inverter_day(self.coordinator.data[INVERTER_IDENTIFIER][self._isn]["data"])
+        if day is not None:
+            self._has_inverter_day = True
+            self._inverter_day_missing_since = None
+            if self.last_reset is not None and day < self.last_reset.date():
+                return False
+        else:
+            if self._has_inverter_day:
+                self._inverter_day_missing_since = self._inverter_day_missing_since or now
+                if now - self._inverter_day_missing_since < INVERTER_DAY_TIMEOUT:
+                    return False
+                self._has_inverter_day = False
+            day = now.date()
+
+        last_reset = dt_util.start_of_local_day(day)
+        if self.last_reset is None or last_reset > self.last_reset:
+            self._attr_last_reset = last_reset
+        return True
 
 
 def _create_mppt_power_mapper(
@@ -448,7 +517,10 @@ def create_inverter_entities_description(
             data_field_value_multiply=0.1,
             native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             device_class=SensorDeviceClass.ENERGY,
-            state_class=SensorStateClass.TOTAL_INCREASING,
+            # A hybrid inverter subtracts the energy it draws from the AC side, so this can fall
+            # and go below zero, which TOTAL_INCREASING does not support.
+            state_class=SensorStateClass.TOTAL,
+            resets_daily=True,
         ),
         SolplanetSensorEntityDescription(
             key=f"{isn}_tmp",
