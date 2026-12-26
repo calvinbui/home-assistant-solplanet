@@ -25,9 +25,14 @@ COMPONENT_DIR = Path(__file__).parents[1] / "custom_components" / "solplanet"
 def _catalog() -> dict[str, list]:
     """Return descriptions for every static and dynamic entity family."""
     coordinator = FakeCoordinator()
+    battery_info = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["info"]
+    battery_info.charge_max_p, battery_info.discharge_max_p = 3000, 12000
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["time_of_use"] = {"Mon": {"periods": []}}
+    inverter_data = coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"]
+    inverter_data.wan, inverter_data.vll = 0, [3933, 3942, 3950]
     legacy_meter = "legacy-meter"
     coordinator.data[METER_IDENTIFIER][legacy_meter] = {
-        "data": SimpleNamespace(pac=1, iet=2, oet=3, itd=4, otd=5),
+        "data": SimpleNamespace(pac=1, iet=2, oet=3, itd=4, otd=5, vac_phs=[2300, 2310, 2320]),
         "info": {},
     }
     legacy_submeter = "legacy-submeter"
@@ -225,6 +230,7 @@ def test_categories_and_default_enablement_follow_entity_policy() -> None:
     disabled_diagnostics = {
         "temperature",
         "total_working_hours",
+        "sample_time",
         "battery_temperature",
         "network_mode",
         "wifi_ssid",
@@ -242,6 +248,7 @@ def test_categories_and_default_enablement_follow_entity_policy() -> None:
     enabled_actionable = {
         "inverter_status",
         "error_code",
+        "warning_code",
         "warnings",
         "communication_status",
         "battery_status",

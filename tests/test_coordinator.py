@@ -66,6 +66,7 @@ def _api(version: str = "v2") -> SimpleNamespace:
         get_inverter_info=AsyncMock(),
         get_inverter_data=AsyncMock(),
         get_grid_status=AsyncMock(return_value=1),
+        get_line_voltages=AsyncMock(return_value=[3933, 3942, 3950]),
         get_battery_info=AsyncMock(),
         get_battery_data=AsyncMock(),
         get_meter_info=AsyncMock(),
@@ -78,6 +79,7 @@ def _api(version: str = "v2") -> SimpleNamespace:
         set_battery_config=AsyncMock(),
         set_schedule_slots=AsyncMock(),
         set_schedule_power=AsyncMock(),
+        replace_time_of_use_day=AsyncMock(return_value={"periods": []}),
         set_schedule_pin=AsyncMock(),
         set_schedule_pout=AsyncMock(),
     )
@@ -771,6 +773,7 @@ GATEWAY_WIDE_WRITES = {
     "schedule-power": lambda coordinator, sn: coordinator.set_battery_schedule_power(1200, 2200, sn=sn),
     "schedule-slots": lambda coordinator, sn: coordinator.modify_battery_schedule(sn, lambda slots: slots),
     "schedule-day": lambda coordinator, sn: coordinator.replace_battery_schedule_day(sn, "Mon", []),
+    "time-of-use-day": lambda coordinator, sn: coordinator.replace_time_of_use_day(sn, "Mon", {"plan": []}),
 }
 
 
@@ -786,6 +789,7 @@ def _gateway_requests(api: SimpleNamespace) -> int:
             "set_schedule_pout",
             "set_schedule_power",
             "set_schedule_slots",
+            "replace_time_of_use_day",
         )
     )
 
@@ -1947,6 +1951,7 @@ async def test_battery_metadata_preserves_previous_values_on_failures() -> None:
         "work_modes": {"all": [], "selected": None},
         "schedule": {"old": True},
         "more_settings": {"power_on": True},
+        "time_of_use": {"old": True},
     }
     runtime.data[BATTERY_IDENTIFIER] = {"bat": previous}
     coordinator = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
@@ -1957,6 +1962,72 @@ async def test_battery_metadata_preserves_previous_values_on_failures() -> None:
 
     await coordinator._async_update_battery_metadata([storage])
     assert runtime.data[BATTERY_IDENTIFIER]["bat"] == previous
+
+
+@pytest.mark.asyncio
+async def test_replace_time_of_use_day_publishes_the_read_back_of_a_known_week() -> None:
+    _, api, runtime, coordinator = _base_coordinator()
+    known = {"Mon": {"periods": ["old"]}, "Tus": {"periods": ["kept"]}}
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {"time_of_use": known}, "unread": {"time_of_use": {}}}
+
+    await coordinator.replace_time_of_use_day("bat", "Mon", {"plan": []})
+
+    api.replace_time_of_use_day.assert_awaited_once_with("Mon", {"plan": []})
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {
+        "Mon": {"periods": []},
+        "Tus": {"periods": ["kept"]},
+    }
+    # A week that was never read stays empty instead of showing one day.
+    assert runtime.data[BATTERY_IDENTIFIER]["unread"]["time_of_use"] == {}
+    runtime.coordinator.async_update_listeners.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "key"),
+    [
+        (NotImplementedError(), "battery_operation_unsupported_v1"),
+        (RuntimeError("not shown"), "battery_operation_failed"),
+    ],
+)
+async def test_replace_time_of_use_day_failure_keeps_the_known_week(failure: Exception, key: str) -> None:
+    _, api, runtime, coordinator = _base_coordinator()
+    runtime.data[BATTERY_IDENTIFIER] = {"bat": {"time_of_use": {"Mon": {"periods": ["old"]}}}}
+    api.replace_time_of_use_day.side_effect = failure
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await coordinator.replace_time_of_use_day("bat", "Mon", {"plan": []})
+
+    assert exc_info.value.translation_key == key
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {"Mon": {"periods": ["old"]}}
+
+
+@pytest.mark.asyncio
+async def test_time_of_use_schedule_is_read_in_every_work_mode() -> None:
+    """The plan is saved whatever mode runs, and a gateway without one leaves it unset."""
+    hass = HomeAssistant("/tmp")
+    api = _api()
+    api.get_time_of_use_schedule = AsyncMock(return_value={"Mon": {"periods": []}})
+    runtime = SolplanetRuntimeData(api)
+    coordinator = SolplanetMetadataUpdateCoordinator(hass, runtime, _entry())
+    storage = SimpleNamespace(isn="bat", isStorage=lambda: True)
+
+    api.get_battery_info.return_value = SimpleNamespace(type=1, mod_r=4)
+    api.get_time_of_use_schedule.return_value = None
+    await coordinator._async_update_battery_metadata([storage])
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] is None
+
+    api.get_time_of_use_schedule.return_value = {"Mon": {"periods": []}}
+    await coordinator._async_update_battery_metadata([storage])
+    assert api.get_time_of_use_schedule.await_count == 2
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {"Mon": {"periods": []}}
+
+    # A partial or failed read keeps the last complete plan.
+    api.get_time_of_use_schedule.return_value = None
+    await coordinator._async_update_battery_metadata([storage])
+    api.get_time_of_use_schedule.side_effect = RuntimeError("offline")
+    await coordinator._async_update_battery_metadata([storage])
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {"Mon": {"periods": []}}
 
 
 @pytest.mark.asyncio
@@ -2853,6 +2924,71 @@ async def test_grid_status_transient_failure_retries_on_next_poll(failure: objec
             assert coordinator.last_update_success
             clock.return_value += coordinator.update_interval.total_seconds()
     assert api.get_grid_status.await_count == 3
+
+
+def _line_voltage_coordinator(
+    api: SimpleNamespace, *, fallbacks: bool = True
+) -> tuple[SolplanetRuntimeData, SolplanetInverterUpdateCoordinator]:
+    """Return a coordinator for one inverter at Modbus address 7."""
+    runtime = SolplanetRuntimeData(api)
+    runtime.data[INVERTER_IDENTIFIER] = {"inv": {"info": GetInverterInfoItemResponse(add=7)}}
+    coordinator = SolplanetInverterUpdateCoordinator(
+        HomeAssistant("/tmp"), runtime, _entry(modbus_telemetry_fallbacks=fallbacks), timedelta(seconds=60)
+    )
+    return runtime, coordinator
+
+
+async def test_line_voltages_modbus_fallback() -> None:
+    """Line-to-line voltages are read from the discovered slave without changing JSON telemetry."""
+    api = _api()
+    data = GetInverterDataResponse(pac=456, vac=[2283, 2261, 2298])
+    api.get_inverter_data.return_value = data
+    runtime, coordinator = _line_voltage_coordinator(api)
+    await coordinator.async_refresh()
+    result = runtime.data[INVERTER_IDENTIFIER]["inv"]["data"]
+    assert (result.vll, result.vac, result.pac) == ([3933, 3942, 3950], [2283, 2261, 2298], 456)
+    assert data.vll is None
+    api.get_line_voltages.assert_awaited_once_with(7)
+    api.modbus_write_single_holding_register.assert_not_awaited()
+    api.modbus_write_multiple_holding_registers.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "response", [None, 3933, [3933, 3942], [3933, 65535, 3950], [3933, True, 3950], {"exception_code": 2}]
+)
+async def test_line_voltages_invalid_modbus_result_is_unknown(response: object) -> None:
+    api = _api()
+    api.get_inverter_data.return_value = GetInverterDataResponse(pac=123)
+    api.get_line_voltages.return_value = response
+    runtime, coordinator = _line_voltage_coordinator(api)
+    await coordinator.async_refresh()
+    result = runtime.data[INVERTER_IDENTIFIER]["inv"]["data"]
+    assert (result.vll, result.grid_sts, result.pac) == (None, 1, 123)
+    assert coordinator.last_update_success
+
+
+async def test_line_voltages_unsupported_registers_stop_without_stopping_grid_status() -> None:
+    """An inverter without the registers is asked once; the grid status read keeps running."""
+    api = _api()
+    api.get_inverter_data.side_effect = [GetInverterDataResponse(pac=n) for n in range(3)]
+    api.get_line_voltages.side_effect = NotImplementedError("unsupported")
+    runtime, coordinator = _line_voltage_coordinator(api)
+    for n in range(3):
+        await coordinator.async_refresh()
+        result = runtime.data[INVERTER_IDENTIFIER]["inv"]["data"]
+        assert (result.vll, result.grid_sts, result.pac) == (None, 1, n)
+    api.get_line_voltages.assert_awaited_once_with(7)
+    assert api.get_grid_status.await_count == 3
+
+
+@pytest.mark.parametrize(("version", "fallbacks"), [("v1", True), ("v2", False)])
+async def test_line_voltages_are_not_read_for_v1_or_without_opt_in(version: str, fallbacks: bool) -> None:
+    api = _api(version)
+    api.get_inverter_data.return_value = GetInverterDataResponse(pac=123)
+    runtime, coordinator = _line_voltage_coordinator(api, fallbacks=fallbacks)
+    await coordinator.async_refresh()
+    api.get_line_voltages.assert_not_awaited()
+    assert runtime.data[INVERTER_IDENTIFIER]["inv"]["data"].vll is None
 
 
 @pytest.mark.parametrize("configured", [None, False])

@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from dataclasses import asdict, dataclass, fields, is_dataclass
-from typing import Any, ClassVar, TypeGuard, cast
+from typing import Any, ClassVar, NotRequired, TypedDict, TypeGuard, cast
 
 from aiohttp import ClientError, ClientResponse, ClientResponseError, ClientSession, ClientTimeout
 
@@ -77,6 +77,20 @@ def _battery_config_key(info: GetBatteryInfoResponse) -> BatteryConfigKey:
 # ============================================================================
 # HTTP Client
 # ============================================================================
+
+
+def is_grid_status(value: object) -> TypeGuard[int]:
+    """Return whether a register value is a grid connection status (1=connected, 0=disconnected)."""
+    return type(value) is int and value in (0, 1)
+
+
+def is_line_voltages(value: object) -> TypeGuard[list[int]]:
+    """Return whether register values are the three line-to-line voltages in 0.1 V."""
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(type(voltage) is int and 0 <= voltage < 0xFFFF for voltage in value)
+    )
 
 
 class SolplanetClient:
@@ -479,10 +493,10 @@ class ScheduleSlot:
 
     def validate_duration(self) -> None:
         """Validate slot duration doesn't cross midnight."""
-        end_hour = self.start_hour + self.duration
-        if end_hour > 24:
+        end_minutes = (self.start_hour + self.duration) * 60 + self.start_minute
+        if end_minutes > 24 * 60:
             raise ValueError(
-                f"Slot ending at {end_hour}:00 crosses midnight. At {self.start_hour}:00 max duration is {24 - self.start_hour} hours"
+                f"Slot {self.human_readable()} crosses midnight; split it into periods on separate days"
             )
 
     @staticmethod
@@ -546,12 +560,11 @@ class BatterySchedule:
 
     @staticmethod
     def encode_schedule(slots: dict[str, list[ScheduleSlot]], pin: int = 0, pout: int = 0) -> dict:
-        """Encode slots into raw schedule."""
-        # Validate slots for each day
-        for day_slots in slots.values():
-            if day_slots:  # Only validate if there are slots
-                ScheduleSlot.validate_slots(day_slots)
+        """Encode slots into raw schedule.
 
+        Slots are not validated here: a write sends the whole week back, and only the day
+        being changed is checked, by the action that changes it.
+        """
         return {
             **{
                 day: [slot.to_raw() for slot in day_slots]
@@ -561,6 +574,127 @@ class BatterySchedule:
             "Pin": pin,
             "Pout": pout,
         }
+
+
+class TimeOfUsePeriod(TypedDict):
+    """One period of a Time of use day in readable form."""
+
+    start: str
+    end: str
+    power_w: int
+    target_soc: int
+    grid_charge: bool
+    grid_charge_power_w: NotRequired[int | None]
+
+
+class TimeOfUseDay(TypedDict):
+    """One weekday of the Time of use plan in readable form.
+
+    An energy pattern the integration has no name for stays visible as the gateway's code.
+    """
+
+    energy_pattern: object
+    periods: list[TimeOfUsePeriod]
+
+
+type TimeOfUseWeek = dict[str, TimeOfUseDay]
+
+
+class RawTimeOfUsePeriod(TypedDict):
+    """One period as the gateway stores it; `gp` is only sent with grid charging."""
+
+    s: str
+    e: str
+    p: int
+    o: int
+    g: int
+    gp: NotRequired[int]
+
+
+class RawTimeOfUseDay(TypedDict):
+    """One weekday of the Time of use plan as the gateway stores it."""
+
+    plan: list[RawTimeOfUsePeriod]
+    mode: int
+
+
+class TimeOfUseSchedule:
+    """Helper for the Time of use plan that the gateway stores per weekday."""
+
+    MODES: ClassVar[dict[int, str]] = {1: "battery_first", 2: "load_first"}
+    MAX_PERIODS: ClassVar[int] = 6
+
+    @staticmethod
+    def day_number(day: str) -> int:
+        """Return the gateway's number of a weekday, from 1 for Monday."""
+        return BatterySchedule.DAYS.index(day) + 1
+
+    @staticmethod
+    def decode_day(raw: object) -> TimeOfUseDay | None:
+        """Return one weekday's plan in readable form, or None when the reply is not a plan."""
+        if not isinstance(raw, dict) or not isinstance(raw.get("plan"), list):
+            return None
+        periods: list[TimeOfUsePeriod] = []
+        for period in raw["plan"]:
+            if not isinstance(period, dict):
+                return None
+            start, end = period.get("s"), period.get("e")
+            power, target_soc, grid_charge = period.get("p"), period.get("o"), period.get("g")
+            if not isinstance(start, str) or not isinstance(end, str):
+                return None
+            if type(power) is not int or type(target_soc) is not int or type(grid_charge) is not int:
+                return None
+            # Without grid charging the power means nothing, so a value echoed for it is not shown.
+            grid_charge_power = period.get("gp") if grid_charge == 1 else None
+            periods.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "power_w": power,
+                    "target_soc": target_soc,
+                    "grid_charge": grid_charge == 1,
+                    "grid_charge_power_w": grid_charge_power if isinstance(grid_charge_power, int) else None,
+                }
+            )
+        mode = raw.get("mode")
+        energy_pattern = TimeOfUseSchedule.MODES.get(mode, mode) if type(mode) is int else mode
+        return {"energy_pattern": energy_pattern, "periods": periods}
+
+    @staticmethod
+    def encode_day(periods: list[TimeOfUsePeriod], energy_pattern: str) -> RawTimeOfUseDay:
+        """Encode one weekday's plan from the readable form that `decode_day` returns.
+
+        Raises:
+            ValueError: Unless 1 to 6 periods cover the day from 00:00 to 24:00 without a gap.
+        """
+        if not 1 <= len(periods) <= TimeOfUseSchedule.MAX_PERIODS:
+            raise ValueError(f"A day needs 1 to {TimeOfUseSchedule.MAX_PERIODS} periods")
+        plan: list[RawTimeOfUsePeriod] = []
+        expected_start = "00:00"
+        for period in periods:
+            start, end = period["start"], period["end"]
+            if start != expected_start:
+                raise ValueError(f"Period {start} - {end} must start at {expected_start}")
+            if end <= start:
+                raise ValueError(f"Period {start} - {end} must end after it starts")
+            raw: RawTimeOfUsePeriod = {
+                "g": int(period["grid_charge"]),
+                "p": period["power_w"],
+                "o": period["target_soc"],
+                "s": start,
+                "e": end,
+            }
+            if period["grid_charge"]:
+                grid_charge_power = period.get("grid_charge_power_w")
+                if grid_charge_power is None:
+                    raise ValueError(f"Period {start} - {end} needs a grid charging power")
+                raw["gp"] = grid_charge_power
+            plan.append(raw)
+            expected_start = end
+        if expected_start != "24:00":
+            raise ValueError("The last period must end at 24:00")
+        modes = {name: code for code, name in TimeOfUseSchedule.MODES.items()}
+        return {"plan": plan, "mode": modes[energy_pattern]}
 
 
 # ============================================================================
@@ -599,6 +733,7 @@ class GetInverterDataResponse:
         pac3: Phase 3 active power in W
         qac3: Phase 3 reactive power in VAr
         grid_sts: Grid connection status (1=connected, 0=disconnected)
+        vll: AC line-to-line voltages RS, RT and ST in 0.1 V (read over Modbus)
 
     """
 
@@ -628,6 +763,7 @@ class GetInverterDataResponse:
     pac3: int | None = None
     qac3: int | None = None
     grid_sts: int | None = None
+    vll: list[int] | None = None
 
 
 @dataclass
@@ -947,6 +1083,8 @@ class GetBatteryInfoResponse:
         charging: Charging status
         charge_max: Max state of charge in %
         discharge_max: Min state of charge in %
+        charge_max_p: Max charging power in W
+        discharge_max_p: Max discharging power in W
 
     """
 
@@ -962,6 +1100,8 @@ class GetBatteryInfoResponse:
     charging: int | None = None
     charge_max: int | None = None
     discharge_max: int | None = None
+    charge_max_p: int | None = None
+    discharge_max_p: int | None = None
 
 
 @dataclass
@@ -1085,18 +1225,33 @@ class SolplanetApiV2(ModbusApiMixin):
         _LOGGER.debug("Creating api v2 instance")
         self.client = client
 
-    async def get_grid_status(self, device_address: int) -> int | None:
-        """Read the V2 inverter's grid connection status from input register 31391."""
-        async with asyncio.timeout(3):
-            status = await self.modbus_read_input_registers(
+    async def _read_optional_input_registers(
+        self, name: str, device_address: int, register_address: int, register_count: int = 1
+    ) -> ModbusResponse:
+        """Read U16 input registers that only some V2 inverters have."""
+        # A gateway can take several seconds to pass a Modbus read on to the inverter.
+        async with asyncio.timeout(8):
+            response = await self.modbus_read_input_registers(
                 data_type=DataType.U16,
                 device_address=device_address,
-                register_address=31391,
-                register_count=1,
+                register_address=register_address,
+                register_count=register_count,
             )
-        if isinstance(status, dict) and status.get("exception_code") in (1, 2):
-            raise NotImplementedError("Grid status register is not supported")
-        return status if type(status) is int and status in (0, 1) else None
+        if isinstance(response, dict) and response.get("exception_code") in (1, 2):
+            raise NotImplementedError(f"{name} is not supported")
+        return response
+
+    async def get_grid_status(self, device_address: int) -> int | None:
+        """Read the V2 inverter's grid connection status from input register 31391."""
+        status = await self._read_optional_input_registers("Grid status register", device_address, 31391)
+        return status if is_grid_status(status) else None
+
+    async def get_line_voltages(self, device_address: int) -> list[int] | None:
+        """Read the V2 inverter's line-to-line voltages RS, RT and ST from input registers 31365-31367."""
+        voltages = await self._read_optional_input_registers(
+            "Line voltage registers", device_address, 31365, register_count=3
+        )
+        return voltages if is_line_voltages(voltages) else None
 
     async def get_inverter_data(self, sn: str) -> GetInverterDataResponse:
         """Get inverter data."""
@@ -1236,6 +1391,44 @@ class SolplanetApiV2(ModbusApiMixin):
             "Pout": raw_response.get("Pout", 0),
         }
 
+    async def get_time_of_use_schedule(self) -> TimeOfUseWeek | None:
+        """Get the Time of use plan of every weekday.
+
+        The gateway keeps this plan itself and returns one weekday per request, numbered from
+        1 for Monday. It is separate from the Custom mode schedule. None means that at least
+        one weekday was not returned as a plan, so a partial week is never shown.
+        """
+        _LOGGER.debug("Getting Time of use schedule")
+        week: TimeOfUseWeek = {}
+        for day in BatterySchedule.DAYS:
+            decoded = await self._get_time_of_use_day(day)
+            if decoded is None:
+                return None
+            week[day] = decoded
+        return week
+
+    async def _get_time_of_use_day(self, day: str) -> TimeOfUseDay | None:
+        """Get one weekday's Time of use plan, or None when the gateway does not return a plan."""
+        number = TimeOfUseSchedule.day_number(day)
+        return TimeOfUseSchedule.decode_day(await self.client.get(f"getchargeplan.cgi?date={number}"))
+
+    async def replace_time_of_use_day(self, day: str, plan: RawTimeOfUseDay) -> TimeOfUseDay:
+        """Write one weekday's encoded Time of use plan and return it as read back.
+
+        Other weekdays are stored separately on the gateway and are not sent.
+
+        Raises:
+            RuntimeError: The gateway rejected the write or the read-back does not show it.
+        """
+        _LOGGER.debug("Setting Time of use plan for %s: %s", day, plan)
+        value = {**plan, "date": TimeOfUseSchedule.day_number(day)}
+        await self._write_schedule(SetScheduleRequest(value=value, action="setchargeplan"))
+        await asyncio.sleep(BATTERY_CONFIG_VERIFY_DELAY)
+        read_back = await self._get_time_of_use_day(day)
+        if read_back is None or read_back != TimeOfUseSchedule.decode_day(plan):
+            raise RuntimeError(f"The gateway does not show the written Time of use plan: {read_back}")
+        return read_back
+
     async def set_schedule_power(self, pin: int | None = None, pout: int | None = None) -> None:
         """Set battery schedule power configuration."""
         current = await self.get_schedule()
@@ -1246,18 +1439,7 @@ class SolplanetApiV2(ModbusApiMixin):
             pin=pin if pin is not None else current["Pin"],
             pout=pout if pout is not None else current["Pout"],
         )
-        request = SetScheduleRequest(value=schedule)
-        rsp = await self.client.post("setting.cgi", request)
-
-        # Firmware responses vary. Common success patterns observed:
-        # - HTTP 200 + {"dat": "ok"}
-        # - {"status": 200, ...}
-        # We fail fast only when an explicit failure is indicated.
-        if isinstance(rsp, dict):
-            if rsp.get("status") is not None and rsp.get("status") != 200:
-                raise RuntimeError(f"Schedule update failed: {rsp}")
-            if rsp.get("dat") is not None and rsp.get("dat") != "ok":
-                raise RuntimeError(f"Schedule update failed: {rsp}")
+        await self._write_schedule(SetScheduleRequest(value=schedule))
 
     async def set_schedule_pin(self, pin: int) -> None:
         """Set battery schedule pin configuration."""
@@ -1270,7 +1452,13 @@ class SolplanetApiV2(ModbusApiMixin):
     async def set_schedule_slots(self, schedule: dict) -> None:
         """Set battery schedule."""
         _LOGGER.debug("Setting battery schedule: %s", schedule)
-        request = SetScheduleRequest(value=schedule)
+        await self._write_schedule(SetScheduleRequest(value=schedule))
+
+    async def _write_schedule(self, request: SetScheduleRequest) -> None:
+        """Send a schedule write and fail only when the gateway explicitly rejects it.
+
+        Firmware replies vary: HTTP 200 with {"dat": "ok"}, or {"status": 200, ...}.
+        """
         rsp = await self.client.post("setting.cgi", request)
         if isinstance(rsp, dict):
             if rsp.get("status") is not None and rsp.get("status") != 200:
@@ -1300,6 +1488,8 @@ __all__ = [
     "GetMeterDataResponse",
     "GetMeterInfoResponse",
     "ModbusApiMixin",
+    "RawTimeOfUseDay",
+    "RawTimeOfUsePeriod",
     "ScheduleSlot",
     "SetBatteryConfigRequest",
     "SetBatteryConfigValueRequest",
@@ -1308,4 +1498,8 @@ __all__ = [
     "SolplanetApiV1",
     "SolplanetApiV2",
     "SolplanetClient",
+    "TimeOfUseDay",
+    "TimeOfUsePeriod",
+    "TimeOfUseSchedule",
+    "TimeOfUseWeek",
 ]

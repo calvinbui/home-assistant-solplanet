@@ -3,7 +3,8 @@
 import logging
 from collections import abc
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import Any, override
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -28,9 +29,16 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_time_change
+from homeassistant.util import dt as dt_util
 
 from . import SolplanetConfigEntry
-from .client import GetInverterDataResponse
+from .client import (
+    BatterySchedule,
+    GetInverterDataResponse,
+    ScheduleSlot,
+    TimeOfUseWeek,
+)
 from .const import (
     BATTERY_COMMUNICATION_STATUS,
     BATTERY_ERRORS_1,
@@ -48,10 +56,16 @@ from .const import (
     INVERTER_ERROR_CODES,
     INVERTER_IDENTIFIER,
     INVERTER_STATUS,
+    INVERTER_WARNING_CODES,
     METER_IDENTIFIER,
 )
 from .coordinator import SolplanetDataUpdateCoordinator
-from .entity import SolplanetEntity, SolplanetEntityDescription, get_entity_unique_id
+from .entity import (
+    SolplanetEntity,
+    SolplanetEntityDescription,
+    get_entity_unique_id,
+    should_create_entity,
+)
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -66,7 +80,7 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
     """Representation of a Solplanet sensor."""
 
     entity_description: SolplanetSensorEntityDescription
-    _attr_native_value: float | int | str | None
+    _attr_native_value: float | int | str | datetime | None
 
     def __init__(
         self,
@@ -76,6 +90,118 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(description=description, isn=isn, coordinator=coordinator)
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # A saved schedule shows today's periods, so its day changes without new data.
+        if self.entity_description.data_field_data_type in ("schedule", "time_of_use"):
+            self.async_on_remove(
+                async_track_time_change(
+                    self.hass,
+                    callback(lambda _: self._handle_coordinator_update()),
+                    hour=0,
+                    minute=0,
+                    second=0,
+                )
+            )
+
+
+def _today() -> str:
+    """Return today's weekday as the schedules name it."""
+    return BatterySchedule.DAYS[dt_util.now().weekday()]
+
+
+def _schedule_today_count(slots: dict[str, list[ScheduleSlot]]) -> int | None:
+    today = slots.get(_today())
+    return len(today) if today is not None else None
+
+
+def _schedule_attributes(schedule: dict[str, Any]) -> dict[str, Any]:
+    day = _today()
+    week = {key: [slot.human_readable() for slot in slots] for key, slots in schedule["slots"].items()}
+    return {
+        "day": day,
+        "periods_today": week.get(day),
+        "weekly_schedule": week,
+        "charging_power_w": schedule["Pin"],
+        "discharging_power_w": schedule["Pout"],
+    }
+
+
+def _time_of_use_today_count(week: TimeOfUseWeek) -> int | None:
+    today = week.get(_today())
+    return len(today["periods"]) if today is not None else None
+
+
+def _time_of_use_attributes(week: TimeOfUseWeek) -> dict[str, object]:
+    day = _today()
+    today = week[day]
+    return {
+        "day": day,
+        "energy_pattern": today["energy_pattern"],
+        "periods_today": today["periods"],
+        "weekly_schedule": week,
+    }
+
+
+def _create_schedule_today_description(
+    isn: str,
+    name: str,
+    data_type: str,
+    path: list[str | int],
+    today_count: abc.Callable[[Any], int | None],
+    attributes: abc.Callable[[Any], dict[str, Any]],
+) -> SolplanetSensorEntityDescription:
+    """Show how many periods a saved schedule has today, with the whole week as attributes."""
+    return SolplanetSensorEntityDescription(
+        key=f"{isn}_{name}",
+        unique_id_suffix=name,
+        translation_key=name,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:calendar-clock",
+        native_unit_of_measurement="periods",
+        data_field_device_type=BATTERY_IDENTIFIER,
+        data_field_data_type=data_type,
+        data_field_path=path,
+        data_field_value_mapper=today_count,
+        attributes_fn=attributes,
+    )
+
+
+def _parse_sample_time(value: object) -> datetime | None:
+    """Convert dongle timestamps to UTC using HA's timezone for local times."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = (
+            datetime.strptime(value, "%Y%m%d%H%M%S") if len(value) == 14 else dt_util.parse_datetime(value)
+        )
+    except ValueError:
+        return None
+    return dt_util.as_utc(parsed) if parsed is not None else None
+
+
+def _create_sample_time_description(isn: str, device_type: str) -> SolplanetSensorEntityDescription:
+    """Expose the source timestamp without substituting the polling time."""
+    return SolplanetSensorEntityDescription(
+        key=f"{isn}_sample_time",
+        translation_key="sample_time",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        data_field_device_type=device_type,
+        data_field_data_type="data",
+        data_field_path=["tim"],
+        data_field_value_mapper=_parse_sample_time,
+        device_class=SensorDeviceClass.TIMESTAMP,
+    )
+
+
+def _inverter_warning(value: int) -> str | None:
+    """Keep unknown warning codes visible and unsupported values unknown."""
+    if value == 0xFFFF:
+        return None
+    return INVERTER_WARNING_CODES.get(value, f"Unknown (code: {value})")
 
 
 def _create_mppt_power_mapper(
@@ -348,6 +474,7 @@ def create_inverter_entities_description(
 ) -> list[SolplanetSensorEntityDescription]:
     """Create entities for inverter."""
     sensors = [
+        _create_sample_time_description(isn, INVERTER_IDENTIFIER),
         SolplanetSensorEntityDescription(
             key=f"{isn}_flg",
             translation_key="inverter_status",
@@ -508,6 +635,38 @@ def create_inverter_entities_description(
                 ),
             ]
         )
+
+    # Not every inverter reports a warning code.
+    warning = SolplanetSensorEntityDescription(
+        key=f"{isn}_wan",
+        translation_key="warning_code",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        data_field_device_type=INVERTER_IDENTIFIER,
+        data_field_data_type="data",
+        data_field_path=["wan"],
+        data_field_value_mapper=_inverter_warning,
+        attributes_fn=lambda data: {"code": getattr(data, "wan", None)},
+    )
+    if should_create_entity(coordinator, "sensor", warning, isn):
+        sensors.append(warning)
+
+    # Only some V2 inverters have the line-to-line voltage registers.
+    for i, phases in enumerate(("RS", "RT", "ST")):
+        line_voltage = SolplanetSensorEntityDescription(
+            key=f"{isn}_vll_{i}",
+            translation_key="ac_line_voltage",
+            translation_placeholders={"phases": phases},
+            entity_category=EntityCategory.DIAGNOSTIC,
+            data_field_device_type=INVERTER_IDENTIFIER,
+            data_field_data_type="data",
+            data_field_path=["vll", i],
+            data_field_value_multiply=0.1,
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            device_class=SensorDeviceClass.VOLTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+        )
+        if should_create_entity(coordinator, "sensor", line_voltage, isn):
+            sensors.append(line_voltage)
 
     data: GetInverterDataResponse | None = coordinator.data[INVERTER_IDENTIFIER][isn]["data"]
     if data is None:
@@ -754,6 +913,20 @@ def create_meter_entities_description(
         return _create_submeter_entities_description(isn)
 
     sensors: list[SolplanetSensorEntityDescription] = [
+        _create_sample_time_description(isn, METER_IDENTIFIER),
+        SolplanetSensorEntityDescription(
+            key=f"{isn}_frequency",
+            translation_key="frequency",
+            entity_registry_enabled_default=False,
+            data_field_device_type=METER_IDENTIFIER,
+            data_field_data_type="data",
+            data_field_path=["meter_general", "fac"],
+            data_field_NaN_value=0xFFFF,
+            data_field_value_multiply=0.01,
+            native_unit_of_measurement=UnitOfFrequency.HERTZ,
+            device_class=SensorDeviceClass.FREQUENCY,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
         SolplanetSensorEntityDescription(
             key=f"{isn}_pac",
             translation_key="grid_power",
@@ -810,6 +983,32 @@ def create_meter_entities_description(
             state_class=SensorStateClass.TOTAL_INCREASING,
         ),
     ]
+
+    for field, translation, unit, device_class, multiplier, nan in (
+        ("vac_phs", "ac_phase_voltage", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, 0.1, 0xFFFF),
+        ("iac_phs", "ac_phase_current", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, 0.1, 0xFFFF),
+        ("pac_phs", "ac_phase_power", UnitOfPower.WATT, SensorDeviceClass.POWER, 1, 0x80000000),
+    ):
+        for phase in range(len(getattr(meter_entry.get("data"), field, None) or [])):
+            sensors.append(
+                SolplanetSensorEntityDescription(
+                    key=f"{isn}_{field}_{phase}",
+                    translation_key=translation,
+                    translation_placeholders={"phase": str(phase + 1)},
+                    entity_registry_enabled_default=False,
+                    data_field_device_type=METER_IDENTIFIER,
+                    data_field_data_type="data",
+                    data_field_path=[field, phase],
+                    data_field_value_multiply=multiplier,
+                    data_field_NaN_value=nan,
+                    data_field_value_mapper=(lambda value: None if value == -0x80000000 else value)
+                    if field == "pac_phs"
+                    else None,
+                    native_unit_of_measurement=unit,
+                    device_class=device_class,
+                    state_class=SensorStateClass.MEASUREMENT,
+                )
+            )
 
     sensors.extend(
         _create_power_limit_entities_description(
@@ -988,6 +1187,10 @@ def create_battery_entities_description(
 ) -> list[SolplanetSensorEntityDescription]:
     """Create entities for battery."""
     sensors = [
+        _create_schedule_today_description(
+            isn, "custom_schedule_today", "schedule", ["slots"], _schedule_today_count, _schedule_attributes
+        ),
+        _create_sample_time_description(isn, BATTERY_IDENTIFIER),
         SolplanetSensorEntityDescription(
             key=f"{isn}_cst",
             translation_key="communication_status",
@@ -1349,6 +1552,36 @@ def create_battery_entities_description(
             ]
         )
 
+    # Not every gateway keeps a Time of use plan.
+    time_of_use = _create_schedule_today_description(
+        isn,
+        "time_of_use_schedule_today",
+        "time_of_use",
+        [],
+        _time_of_use_today_count,
+        _time_of_use_attributes,
+    )
+    if should_create_entity(coordinator, "sensor", time_of_use, isn):
+        sensors.append(time_of_use)
+
+    # Only some firmware reports the battery's power limits.
+    for field, translation_key in (
+        ("charge_max_p", "max_charge_power"),
+        ("discharge_max_p", "max_discharge_power"),
+    ):
+        power_limit = SolplanetSensorEntityDescription(
+            key=f"{isn}_{field}",
+            translation_key=translation_key,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            data_field_device_type=BATTERY_IDENTIFIER,
+            data_field_data_type="info",
+            data_field_path=[field],
+            native_unit_of_measurement=UnitOfPower.WATT,
+            device_class=SensorDeviceClass.POWER,
+        )
+        if should_create_entity(coordinator, "sensor", power_limit, isn):
+            sensors.append(power_limit)
+
     return sensors
 
 
@@ -1423,10 +1656,20 @@ async def async_setup_entry(
         if new_sensors:
             async_add_entities(new_sensors)
 
+    @callback
+    def _async_add_meter_descriptions() -> None:
+        """Add phase entities when meter telemetry first becomes available."""
+        new_sensors = _create_sensors(METER_IDENTIFIER, set(coordinator.data[METER_IDENTIFIER]))
+        if new_sensors:
+            async_add_entities(new_sensors)
+
     entry.async_on_unload(async_dispatcher_connect(hass, DISCOVERY_SIGNAL, _async_add_discovered_sensors))
     entry.async_on_unload(coordinator.async_add_listener(_async_add_metadata_descriptions))
     if inverter_coordinator := entry.runtime_data.inverter_coordinator:
         entry.async_on_unload(inverter_coordinator.async_add_listener(_async_add_inverter_descriptions))
+
+    if meter_coordinator := entry.runtime_data.meter_coordinator:
+        entry.async_on_unload(meter_coordinator.async_add_listener(_async_add_meter_descriptions))
 
     # Always add entities. If the inverter is slow/sleeping at startup, filtering here would
     # permanently prevent entities from being created.

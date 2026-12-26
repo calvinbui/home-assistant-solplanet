@@ -151,6 +151,31 @@ class FakeHass:
         self.data = data
 
 
+# One Time of use weekday: its periods as the gateway stores them and in the readable form.
+TIME_OF_USE_RAW_PERIODS = [
+    {"g": 1, "p": 0, "o": 100, "gp": 2000, "s": "00:00", "e": "07:00"},
+    {"g": 0, "p": 1000, "o": 45, "s": "07:00", "e": "24:00"},
+]
+TIME_OF_USE_PERIODS = [
+    {
+        "start": "00:00",
+        "end": "07:00",
+        "power_w": 0,
+        "target_soc": 100,
+        "grid_charge": True,
+        "grid_charge_power_w": 2000,
+    },
+    {
+        "start": "07:00",
+        "end": "24:00",
+        "power_w": 1000,
+        "target_soc": 45,
+        "grid_charge": False,
+        "grid_charge_power_w": None,
+    },
+]
+
+
 class FakeCoordinator:
     """Coordinator-shaped object used by platform and entity tests."""
 
@@ -185,6 +210,7 @@ class FakeCoordinator:
             "set_battery_sleep_enabled",
             "modify_battery_schedule",
             "replace_battery_schedule_day",
+            "replace_time_of_use_day",
             "set_meter_power_limit",
             "set_compatibility_meter_power_limit",
         ):
@@ -213,6 +239,7 @@ class FakeEntry:
             coordinator=coordinator,
             api=SimpleNamespace(version=version),
             inverter_coordinator=coordinator,
+            meter_coordinator=None,
         )
         self.unloads: list = []
 
