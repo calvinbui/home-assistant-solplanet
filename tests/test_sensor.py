@@ -164,35 +164,58 @@ def test_energy_today_holds_a_reading_without_a_usable_day_across_the_reset(tim:
     ]
 
 
-def test_energy_today_does_not_return_to_a_reading_from_the_day_before() -> None:
-    """A repeated reply from before the reset does not replace today's value."""
+def test_energy_today_never_returns_to_a_reading_from_the_day_before() -> None:
+    """A repeated reply from before the reset does not replace today's value, however long it lasts."""
     assert _replay_energy_today(
         [
             ("2026-12-26T23:59:46", "20261226235946", 106),
             ("2026-12-27T00:00:29", "20261227000029", 1),
             ("2026-12-27T00:00:40", "20261226235946", 106),
-            ("2026-12-27T00:10:00", "20261227001000", 3),
-        ]
-    ) == [(10.6, "2026-12-26"), (0.1, "2026-12-27"), (0.1, "2026-12-27"), (0.3, "2026-12-27")]
-
-
-def test_energy_today_does_not_freeze_after_a_reading_dated_tomorrow() -> None:
-    """One wrongly dated reply holds the sensor for an hour, not until the next day."""
-    assert _replay_energy_today(
-        [
-            ("2026-12-26T12:00:00", "20261227120000", 106),
-            ("2026-12-26T12:01:00", "20261226120100", 107),
-            ("2026-12-26T13:00:00", "20261226130000", 110),
-            ("2026-12-26T13:01:00", "20261226130100", 111),
-            ("2026-12-26T13:02:00", "20261226130200", 112),
-            ("2026-12-27T00:01:00", "20261227000100", 0),
+            ("2026-12-27T01:30:00", "20261226235946", 106),
+            ("2026-12-27T08:00:00", "20261226235946", 106),
+            ("2026-12-27T08:01:00", "20261227080100", 3),
         ]
     ) == [
-        (10.6, "2026-12-27"),
-        (10.6, "2026-12-27"),
-        (10.6, "2026-12-27"),
-        (11.1, "2026-12-27"),
-        (11.2, "2026-12-27"),
+        (10.6, "2026-12-26"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.1, "2026-12-27"),
+        (0.3, "2026-12-27"),
+    ]
+
+
+def test_energy_today_keeps_the_home_assistant_day_over_an_older_reading() -> None:
+    """A reading from the day before is not used after a start without an inverter day either."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-27T00:00:20", None, 0),
+            ("2026-12-27T00:00:30", "20261226235946", 106),
+            ("2026-12-27T00:01:00", "20261227000100", 1),
+        ]
+    ) == [(0.0, "2026-12-27"), (0.0, "2026-12-27"), (0.1, "2026-12-27")]
+
+
+def test_energy_today_ignores_a_reading_dated_a_day_ahead() -> None:
+    """A valid time that is a day ahead does not start tomorrow's cycle, today or at midnight."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T11:59:00", "20261226115900", 105),
+            ("2026-12-26T12:00:00", "20261227120000", 106),
+            ("2026-12-26T13:02:00", "20261226130200", 112),
+            ("2026-12-27T00:00:19", "20261227000016", 0),
+        ]
+    ) == [(10.5, "2026-12-26"), (10.5, "2026-12-26"), (11.2, "2026-12-26"), (0.0, "2026-12-27")]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("2026-12-26T17:00:00", "2026-12-26T17:00:30"), ("2026-12-27T10:00:00", "2026-12-27T10:00:30")],
+)
+def test_energy_today_follows_an_inverter_clock_in_another_time_zone(before: str, after: str) -> None:
+    """The cycle restarts with the counter when the inverter is hours ahead of or behind the time."""
+    assert _replay_energy_today([(before, "20261226235959", 106), (after, "20261227000029", 0)]) == [
+        (10.6, "2026-12-26"),
         (0.0, "2026-12-27"),
     ]
 
