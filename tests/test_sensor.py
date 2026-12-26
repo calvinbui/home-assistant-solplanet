@@ -133,23 +133,73 @@ def test_energy_today_reset_follows_an_inverter_clock_that_runs_fast() -> None:
     ) == [(10.6, "2026-12-26"), (0.0, "2026-12-27")]
 
 
-@pytest.mark.parametrize("tim", [None, "", "bad", "20261399000000", "20000101000000", "20991231000000"])
-def test_energy_today_keeps_its_reset_when_the_inverter_day_is_unusable(tim: str | None) -> None:
-    """A missing, malformed or implausible time does not start or undo a cycle."""
+UNUSABLE_TIMES = [
+    None,
+    "",
+    "bad",
+    "20261399000000",
+    "20261227999999",
+    "20261227bad",
+    "202612270000160",
+    "20000101000000",
+    "20991231000000",
+]
+
+
+@pytest.mark.parametrize("tim", UNUSABLE_TIMES)
+def test_energy_today_holds_a_reading_without_a_usable_day_across_the_reset(tim: str | None) -> None:
+    """A reading that may be from either side of the reset is not used until the day is known."""
     assert _replay_energy_today(
         [
-            ("2026-12-26T23:59:50", "20261226235946", 106),
+            ("2026-12-26T23:59:46", "20261226235946", 106),
             ("2026-12-27T00:00:05", tim, 106),
-            ("2026-12-27T00:00:19", "20261227000016", 0),
-            ("2026-12-27T00:01:00", tim, 1),
-            ("2026-12-27T00:01:30", "20261226235946", 1),
+            ("2026-12-27T00:00:16", tim, 0),
+            ("2026-12-27T00:00:29", "20261227000029", 1),
+            # An older reading that is repeated does not move the reset back.
+            ("2026-12-27T00:00:40", "20261226235946", 1),
         ]
     ) == [
         (10.6, "2026-12-26"),
         (10.6, "2026-12-26"),
-        (0.0, "2026-12-27"),
+        (10.6, "2026-12-26"),
         (0.1, "2026-12-27"),
         (0.1, "2026-12-27"),
+    ]
+
+
+@pytest.mark.parametrize("tim", UNUSABLE_TIMES)
+def test_energy_today_does_not_reset_early_on_an_unusable_time(tim: str | None) -> None:
+    """A malformed time that starts with tomorrow's date does not start tomorrow's cycle."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T12:00:00", "20261226120000", 106),
+            ("2026-12-26T12:01:00", tim, 107),
+            ("2026-12-26T12:02:00", "20261226120200", 108),
+        ]
+    ) == [(10.6, "2026-12-26"), (10.6, "2026-12-26"), (10.8, "2026-12-26")]
+
+
+def test_energy_today_does_not_freeze_when_the_inverter_day_stays_missing() -> None:
+    """After an hour the Home Assistant day is used until the inverter reports its day again."""
+    assert _replay_energy_today(
+        [
+            ("2026-12-26T23:50:00", "20261226235000", 106),
+            ("2026-12-26T23:55:00", None, 106),
+            ("2026-12-27T00:54:00", None, 3),
+            ("2026-12-27T00:55:00", None, 4),
+            ("2026-12-27T00:56:00", None, 5),
+            ("2026-12-27T00:57:00", "20261227005700", 6),
+            # A usable day starts the hour again.
+            ("2026-12-27T00:58:00", None, 7),
+        ]
+    ) == [
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (10.6, "2026-12-26"),
+        (0.4, "2026-12-27"),
+        (0.5, "2026-12-27"),
+        (0.6, "2026-12-27"),
+        (0.6, "2026-12-27"),
     ]
 
 
