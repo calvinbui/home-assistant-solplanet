@@ -7,10 +7,11 @@ from collections.abc import Callable, Mapping
 import probatio
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from .client import BatterySchedule, BatteryWorkModes, ScheduleSlot
+from .client import BatterySchedule, BatteryWorkModes, ScheduleSlot, TimeOfUseSchedule
 from .const import BATTERY_IDENTIFIER, DOMAIN, METER_IDENTIFIER
 from .coordinator import (
     ScheduleSlots,
@@ -54,6 +55,19 @@ _REPLACE_SCHEDULE_SLOT_SCHEMA = probatio.Schema(
 _SCHEDULE_POWER_SCHEMA = probatio.All(
     _coerce_schedule_int,
     probatio.Range(min=0, max=10000),
+)
+
+# The readable form of a Time of use period, as the schedule sensor shows it.
+_TIME_OF_USE_POWER_SCHEMA = probatio.All(_coerce_schedule_int, probatio.Range(min=0))
+_TIME_OF_USE_PERIOD_SCHEMA = probatio.Schema(
+    {
+        probatio.Required("start"): probatio.Match(r"^([01]\d|2[0-3]):[0-5]\d$"),
+        probatio.Required("end"): probatio.Match(r"^(([01]\d|2[0-3]):[0-5]\d|24:00)$"),
+        probatio.Required("power_w"): _TIME_OF_USE_POWER_SCHEMA,
+        probatio.Required("target_soc"): probatio.All(_coerce_schedule_int, probatio.Range(min=0, max=100)),
+        probatio.Required("grid_charge"): bool,
+        probatio.Optional("grid_charge_power_w"): probatio.Any(None, _TIME_OF_USE_POWER_SCHEMA),
+    }
 )
 
 
@@ -143,6 +157,28 @@ def _resolve_schedule_gateways(
     return dict(targets)
 
 
+def _validate_rated_power(
+    gateways: dict[SolplanetDataUpdateCoordinator, str], powers: list[int | None]
+) -> None:
+    """Refuse a power above the rating of any targeted gateway's inverters."""
+    for coordinator in gateways:
+        max_rate = coordinator.get_max_inverter_rate_w()
+        if any(power is not None and power > max_rate for power in powers):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="target_exceeds_rated_power",
+                translation_placeholders={"max_rate": str(max_rate)},
+            )
+
+
+def _invalid_schedule(err: ValueError) -> ServiceValidationError:
+    return ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="invalid_schedule",
+        translation_placeholders={"error": error_detail(err)},
+    )
+
+
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
     """Set up services for Solplanet integration."""
@@ -156,25 +192,30 @@ def async_setup_services(hass: HomeAssistant) -> None:
             slots = [ScheduleSlot.from_dict(slot_data) for slot_data in call.data["slots"]]
             ScheduleSlot.validate_slots(slots)
         except ValueError as err:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="invalid_schedule",
-                translation_placeholders={"error": error_detail(err)},
-            ) from err
+            raise _invalid_schedule(err) from err
 
-        for coordinator in gateways:
-            max_rate = coordinator.get_max_inverter_rate_w()
-            for power in (call.data.get("pin"), call.data.get("pout")):
-                if power is not None and power > max_rate:
-                    raise ServiceValidationError(
-                        translation_domain=DOMAIN,
-                        translation_key="target_exceeds_rated_power",
-                        translation_placeholders={"max_rate": str(max_rate)},
-                    )
+        _validate_rated_power(gateways, [call.data.get("pin"), call.data.get("pout")])
         for coordinator, isn in gateways.items():
             await coordinator.replace_battery_schedule_day(
                 isn, call.data["day"], slots, pin=call.data.get("pin"), pout=call.data.get("pout")
             )
+
+    async def replace_time_of_use_day(call: ServiceCall) -> None:
+        """Replace the Time of use plan of each selected weekday with the same periods."""
+        gateways = _resolve_schedule_gateways(hass, _build_target(call))
+        periods = call.data["periods"]
+        try:
+            plan = TimeOfUseSchedule.encode_day(periods, call.data["energy_pattern"])
+        except ValueError as err:
+            raise _invalid_schedule(err) from err
+
+        _validate_rated_power(
+            gateways,
+            [power for period in periods for power in (period["power_w"], period.get("grid_charge_power_w"))],
+        )
+        for coordinator, isn in gateways.items():
+            for day in call.data["day"]:
+                await coordinator.replace_time_of_use_day(isn, day, plan)
 
     async def set_battery_config(call: ServiceCall) -> None:
         """Set work mode and SOC limits with a single gateway write."""
@@ -400,6 +441,23 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 ),
                 probatio.Optional("pin"): _SCHEDULE_POWER_SCHEMA,
                 probatio.Optional("pout"): _SCHEDULE_POWER_SCHEMA,
+            }
+        ),
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        "replace_time_of_use_day",
+        replace_time_of_use_day,
+        schema=probatio.Schema(
+            {
+                probatio.Optional("entity_id"): probatio.Any(str, [str]),
+                probatio.Optional("device_id"): probatio.Any(str, [str]),
+                probatio.Required("day"): probatio.All(
+                    cv.ensure_list, [probatio.In(BatterySchedule.DAYS)], probatio.Length(min=1)
+                ),
+                probatio.Required("energy_pattern"): probatio.In(list(TimeOfUseSchedule.MODES.values())),
+                probatio.Required("periods"): [_TIME_OF_USE_PERIOD_SCHEMA],
             }
         ),
     )

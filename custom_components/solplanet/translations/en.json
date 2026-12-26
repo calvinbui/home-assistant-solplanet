@@ -176,9 +176,15 @@
       "led_color": { "name": "LED color" }
     },
     "sensor": {
+      "custom_schedule_today": { "name": "Custom schedule today" },
+      "time_of_use_schedule_today": { "name": "Time of use schedule today" },
+      "max_charge_power": { "name": "Max charge power" },
+      "max_discharge_power": { "name": "Max discharge power" },
       "inverter_status": { "name": "Inverter status" },
       "error_code": { "name": "Error code" },
       "frequency": { "name": "Frequency" },
+      "sample_time": { "name": "Sample time" },
+      "warning_code": { "name": "Warning" },
       "power": { "name": "Power" },
       "apparent_power": { "name": "Apparent power" },
       "reactive_power": { "name": "Reactive power" },
@@ -190,6 +196,7 @@
       "ac_phase_power": { "name": "AC phase {phase} power" },
       "ac_phase_reactive_power": { "name": "AC phase {phase} reactive power" },
       "ac_phase_voltage": { "name": "AC phase {phase} voltage" },
+      "ac_line_voltage": { "name": "AC line voltage {phases}" },
       "ac_phase_current": { "name": "AC phase {phase} current" },
       "mppt_voltage": { "name": "MPPT {mppt} voltage" },
       "mppt_current": { "name": "MPPT {mppt} current" },
