@@ -166,7 +166,6 @@
       "ac_phase_power": { "name": "Potencia fase {phase} CA" },
       "ac_phase_reactive_power": { "name": "Potencia reactiva fase {phase} CA" },
       "ac_phase_voltage": { "name": "Voltaje fase {phase} CA" },
-      "ac_line_voltage": { "name": "Voltaje de línea {phases} CA" },
       "ac_phase_current": { "name": "Corriente fase {phase} CA" },
       "mppt_voltage": { "name": "Voltaje MPPT {mppt}" },
       "mppt_current": { "name": "Corriente MPPT {mppt}" },

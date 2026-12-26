@@ -2003,8 +2003,8 @@ async def test_replace_time_of_use_day_failure_keeps_the_known_week(failure: Exc
 
 
 @pytest.mark.asyncio
-async def test_time_of_use_schedule_is_read_only_in_time_of_use_mode() -> None:
-    """The weekly plan costs seven requests, so other modes do not ask for it."""
+async def test_time_of_use_schedule_is_read_in_every_work_mode() -> None:
+    """The plan is saved whatever mode runs, and a gateway without one leaves it unset."""
     hass = HomeAssistant("/tmp")
     api = _api()
     api.get_time_of_use_schedule = AsyncMock(return_value={"Mon": {"periods": []}})
@@ -2013,13 +2013,13 @@ async def test_time_of_use_schedule_is_read_only_in_time_of_use_mode() -> None:
     storage = SimpleNamespace(isn="bat", isStorage=lambda: True)
 
     api.get_battery_info.return_value = SimpleNamespace(type=1, mod_r=4)
+    api.get_time_of_use_schedule.return_value = None
     await coordinator._async_update_battery_metadata([storage])
-    api.get_time_of_use_schedule.assert_not_awaited()
-    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {}
+    assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] is None
 
-    api.get_battery_info.return_value = SimpleNamespace(type=1, mod_r=5)
+    api.get_time_of_use_schedule.return_value = {"Mon": {"periods": []}}
     await coordinator._async_update_battery_metadata([storage])
-    api.get_time_of_use_schedule.assert_awaited_once_with()
+    assert api.get_time_of_use_schedule.await_count == 2
     assert runtime.data[BATTERY_IDENTIFIER]["bat"]["time_of_use"] == {"Mon": {"periods": []}}
 
     # A partial or failed read keeps the last complete plan.
@@ -3081,14 +3081,6 @@ async def test_set_battery_config_stores_verified_read_back() -> None:
     assert entry["work_modes"]["selected"] == BatteryWorkMode("Reserve power mode", 3, 1)
     runtime.coordinator.async_update_listeners.assert_called_once()
     runtime.coordinator.async_request_refresh.assert_not_awaited()
-
-    # Entering Time of use mode reads its plan, which is not read in other modes; staying in it does not.
-    time_of_use = GetBatteryInfoResponse(type=1, mod_r=5, discharge_max=10, charge_max=95)
-    api.set_battery_config.return_value = time_of_use
-    for _ in range(2):
-        await coordinator.set_battery_config("bat", mode=BatteryWorkMode("Time of use mode", 5, 1))
-        await asyncio.sleep(0)
-        runtime.coordinator.async_request_refresh.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -400,7 +400,7 @@ def test_schedule_slot_conversion_and_display() -> None:
     }
     assert slot.human_readable() == "22:30 - 00:30 (discharge)"
     assert slot.human_readable("{mode}: {start}/{end}") == "discharge: 22:30/00:30"
-    with pytest.raises(ValueError, match="crosses midnight"):
+    with pytest.raises(ValueError, match=r"Slot 22:30 - 00:30 \(discharge\) crosses midnight"):
         slot.validate_duration()
     ScheduleSlot(22, 0, 2, "discharge").validate_duration()
 
@@ -446,6 +446,11 @@ def test_battery_schedule_decode_and_encode() -> None:
         "Pin": 123,
         "Pout": 456,
     }
+
+    # A saved slot that crosses midnight is written back as it is, so it cannot block
+    # a change to another day.
+    saved = ScheduleSlot(22, 30, 2, "discharge")
+    assert BatterySchedule.encode_schedule({"Mon": [first], "Tus": [saved]})["Tus"] == [saved.to_raw()]
 
 
 @pytest.mark.parametrize(

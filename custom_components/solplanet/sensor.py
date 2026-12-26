@@ -34,12 +34,10 @@ from homeassistant.util import dt as dt_util
 
 from . import SolplanetConfigEntry
 from .client import (
-    SCHEDULE_WORK_MODES,
     BatterySchedule,
     GetInverterDataResponse,
     ScheduleSlot,
     TimeOfUseWeek,
-    runs_schedule,
 )
 from .const import (
     BATTERY_COMMUNICATION_STATUS,
@@ -93,20 +91,11 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
         """Initialize the sensor."""
         super().__init__(description=description, isn=isn, coordinator=coordinator)
 
-    @property
-    @override
-    def available(self) -> bool:
-        if not super().available:
-            return False
-        schedule = self.entity_description.data_field_data_type
-        if schedule not in SCHEDULE_WORK_MODES:
-            return True
-        return runs_schedule(self.coordinator.data[BATTERY_IDENTIFIER][self._isn].get("info"), schedule)
-
     @override
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if self.entity_description.data_field_data_type in SCHEDULE_WORK_MODES:
+        # A saved schedule shows today's periods, so its day changes without new data.
+        if self.entity_description.data_field_data_type in ("schedule", "time_of_use"):
             self.async_on_remove(
                 async_track_time_change(
                     self.hass,
@@ -487,16 +476,6 @@ def create_inverter_entities_description(
     sensors = [
         _create_sample_time_description(isn, INVERTER_IDENTIFIER),
         SolplanetSensorEntityDescription(
-            key=f"{isn}_wan",
-            translation_key="warning_code",
-            entity_category=EntityCategory.DIAGNOSTIC,
-            data_field_device_type=INVERTER_IDENTIFIER,
-            data_field_data_type="data",
-            data_field_path=["wan"],
-            data_field_value_mapper=_inverter_warning,
-            attributes_fn=lambda data: {"code": getattr(data, "wan", None)},
-        ),
-        SolplanetSensorEntityDescription(
             key=f"{isn}_flg",
             translation_key="inverter_status",
             entity_category=EntityCategory.DIAGNOSTIC,
@@ -656,6 +635,20 @@ def create_inverter_entities_description(
                 ),
             ]
         )
+
+    # Not every inverter reports a warning code.
+    warning = SolplanetSensorEntityDescription(
+        key=f"{isn}_wan",
+        translation_key="warning_code",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        data_field_device_type=INVERTER_IDENTIFIER,
+        data_field_data_type="data",
+        data_field_path=["wan"],
+        data_field_value_mapper=_inverter_warning,
+        attributes_fn=lambda data: {"code": getattr(data, "wan", None)},
+    )
+    if should_create_entity(coordinator, "sensor", warning, isn):
+        sensors.append(warning)
 
     # Only some V2 inverters have the line-to-line voltage registers.
     for i, phases in enumerate(("RS", "RT", "ST")):
@@ -1014,7 +1007,6 @@ def create_meter_entities_description(
                     native_unit_of_measurement=unit,
                     device_class=device_class,
                     state_class=SensorStateClass.MEASUREMENT,
-                    attributes_fn=lambda data: {"meter_sample_time": getattr(data, "tim", None)},
                 )
             )
 
@@ -1197,14 +1189,6 @@ def create_battery_entities_description(
     sensors = [
         _create_schedule_today_description(
             isn, "custom_schedule_today", "schedule", ["slots"], _schedule_today_count, _schedule_attributes
-        ),
-        _create_schedule_today_description(
-            isn,
-            "time_of_use_schedule_today",
-            "time_of_use",
-            [],
-            _time_of_use_today_count,
-            _time_of_use_attributes,
         ),
         _create_sample_time_description(isn, BATTERY_IDENTIFIER),
         SolplanetSensorEntityDescription(
@@ -1567,6 +1551,18 @@ def create_battery_entities_description(
                 ),
             ]
         )
+
+    # Not every gateway keeps a Time of use plan.
+    time_of_use = _create_schedule_today_description(
+        isn,
+        "time_of_use_schedule_today",
+        "time_of_use",
+        [],
+        _time_of_use_today_count,
+        _time_of_use_attributes,
+    )
+    if should_create_entity(coordinator, "sensor", time_of_use, isn):
+        sensors.append(time_of_use)
 
     # Only some firmware reports the battery's power limits.
     for field, translation_key in (

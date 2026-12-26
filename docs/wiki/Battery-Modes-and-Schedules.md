@@ -20,8 +20,8 @@ On the battery device page, open **Diagnostic > Custom schedule today**.
 The value shows the number of periods for today. Open **Menu > Details** to see
 the periods, weekly schedule and charging and discharging power settings.
 
-This sensor is available in Custom mode and shows **Unavailable** in other modes.
-It updates the day at local midnight using the saved schedule, without a device read.
+The schedule is shown in every work mode, but it only runs in Custom mode. The sensor
+updates the day at local midnight using the saved schedule, without a device read.
 Use the **Set Schedule Slots**, **Replace Schedule Day** or **Clear Schedule**
 actions to change the schedule. See the instructions below.
 
@@ -32,10 +32,10 @@ The value shows the number of periods for today. Open **Menu > Details** to see
 each period's power, target state of charge and grid charging setting, the energy
 pattern and the weekly schedule.
 
-This sensor is available in Time of use mode and shows **Unavailable** in other modes.
-The schedule is read when Home Assistant selects Time of use mode and then once an
-hour, so a change made in the Solplanet app can take up to an hour to appear. The
-Time of use schedule is separate from the Custom mode schedule.
+The schedule is shown in every work mode, but it only runs in Time of use mode. The
+sensor is only created once the dongle reports the schedule. It is read once an hour,
+so a change made in the Solplanet app can take up to an hour to appear. The Time of
+use schedule is separate from the Custom mode schedule.
 
 ## Change A Time Of Use Day
 
@@ -87,9 +87,9 @@ For the ASW008K/010K-SH, Solplanet documents that the inverter operates in Self-
 The ASW008K/010K-SH manual also says Custom mode requires the Ai-Dongle to maintain its normal network connection. App-only operation means Home Assistant is not required; it does not mean the dongle can be removed or left disconnected. Requirements for other models may differ.
 
 1. Open the battery device in Home Assistant.
-2. Check the saved periods in **Custom schedule today**.
-3. Select **Custom mode** under **Work mode**.
-4. Set **Schedule Input Power** and **Schedule Output Power** in watts.
+2. Set **Schedule Input Power** to the charging power you want in watts.
+3. Set **Schedule Output Power** to the discharging power you want in watts.
+4. Set **Work mode** to **Custom mode**.
 5. Open **Developer Tools > Actions**.
 6. Select **Solplanet: Set Schedule Slots**.
 7. Target the battery's **Schedule Configured** binary sensor.

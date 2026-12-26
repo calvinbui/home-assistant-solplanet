@@ -27,7 +27,9 @@ def _catalog() -> dict[str, list]:
     coordinator = FakeCoordinator()
     battery_info = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["info"]
     battery_info.charge_max_p, battery_info.discharge_max_p = 3000, 12000
-    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].vll = [3933, 3942, 3950]
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["time_of_use"] = {"Mon": {"periods": []}}
+    inverter_data = coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"]
+    inverter_data.wan, inverter_data.vll = 0, [3933, 3942, 3950]
     legacy_meter = "legacy-meter"
     coordinator.data[METER_IDENTIFIER][legacy_meter] = {
         "data": SimpleNamespace(pac=1, iet=2, oet=3, itd=4, otd=5, vac_phs=[2300, 2310, 2320]),

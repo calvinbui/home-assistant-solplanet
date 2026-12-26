@@ -348,19 +348,15 @@ class BatteryWorkMode:
     type: int
 
 
-CUSTOM_MODE = BatteryWorkMode("Custom mode", 4, 1)
-TIME_OF_USE_MODE = BatteryWorkMode("Time of use mode", 5, 1)
-
-
 class BatteryWorkModes:
     """Helper to for BatteryWorkMode."""
 
     _battery_modes: ClassVar[list[BatteryWorkMode]] = [
         BatteryWorkMode("Self-consumption mode", 2, 1),
         BatteryWorkMode("Reserve power mode", 3, 1),
-        CUSTOM_MODE,
+        BatteryWorkMode("Custom mode", 4, 1),
         BatteryWorkMode("Off-grid mode", 1, 2),
-        TIME_OF_USE_MODE,
+        BatteryWorkMode("Time of use mode", 5, 1),
     ]
 
     def get_all_modes(self, battery_type: int, mod_r: int) -> list[BatteryWorkMode]:
@@ -499,7 +495,9 @@ class ScheduleSlot:
         """Validate slot duration doesn't cross midnight."""
         end_minutes = (self.start_hour + self.duration) * 60 + self.start_minute
         if end_minutes > 24 * 60:
-            raise ValueError("Slot crosses midnight; split it into periods on separate days")
+            raise ValueError(
+                f"Slot {self.human_readable()} crosses midnight; split it into periods on separate days"
+            )
 
     @staticmethod
     def validate_slots(slots: list[ScheduleSlot]) -> None:
@@ -562,12 +560,11 @@ class BatterySchedule:
 
     @staticmethod
     def encode_schedule(slots: dict[str, list[ScheduleSlot]], pin: int = 0, pout: int = 0) -> dict:
-        """Encode slots into raw schedule."""
-        # Validate slots for each day
-        for day_slots in slots.values():
-            if day_slots:  # Only validate if there are slots
-                ScheduleSlot.validate_slots(day_slots)
+        """Encode slots into raw schedule.
 
+        Slots are not validated here: a write sends the whole week back, and only the day
+        being changed is checked, by the action that changes it.
+        """
         return {
             **{
                 day: [slot.to_raw() for slot in day_slots]
@@ -577,19 +574,6 @@ class BatterySchedule:
             "Pin": pin,
             "Pout": pout,
         }
-
-
-# Each saved schedule only runs in its own work mode, keyed by where its data is stored.
-SCHEDULE_WORK_MODES = {"schedule": CUSTOM_MODE, "time_of_use": TIME_OF_USE_MODE}
-
-
-def runs_schedule(battery_info: object, schedule: str) -> bool:
-    """Return whether the battery's work mode runs the given saved schedule."""
-    mode = SCHEDULE_WORK_MODES[schedule]
-    return (getattr(battery_info, "type", None), getattr(battery_info, "mod_r", None)) == (
-        mode.type,
-        mode.mod_r,
-    )
 
 
 class TimeOfUsePeriod(TypedDict):
@@ -1492,9 +1476,6 @@ class SolplanetApiV2(ModbusApiMixin):
 SolplanetApi = SolplanetApiV2
 
 __all__ = [
-    "CUSTOM_MODE",
-    "SCHEDULE_WORK_MODES",
-    "TIME_OF_USE_MODE",
     "BatterySchedule",
     "BatteryWorkMode",
     "BatteryWorkModes",
@@ -1521,5 +1502,4 @@ __all__ = [
     "TimeOfUsePeriod",
     "TimeOfUseSchedule",
     "TimeOfUseWeek",
-    "runs_schedule",
 ]

@@ -62,12 +62,12 @@ def test_inverter_catalog_handles_sleeping_and_live_dimensions() -> None:
     """Fixed inverter sensors exist while phase and MPPT sensors follow live dimensions."""
     coordinator = FakeCoordinator()
     live = sensor.create_inverter_entities_description(coordinator, "inv-1")
-    assert len(live) == 13 + 6 + 6 + 6
+    assert len(live) == 12 + 6 + 6 + 6
     assert sum(item.key.startswith("inv-1_mppt_power") for item in live) == 2
 
     coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"] = None
     sleeping = sensor.create_inverter_entities_description(coordinator, "inv-1")
-    assert len(sleeping) == 19
+    assert len(sleeping) == 18
 
 
 def test_enum_sensors_declare_every_state_they_can_report() -> None:
@@ -420,7 +420,7 @@ _TUESDAY = datetime(2026, 12, 1, tzinfo=UTC)
         ("pac_phs", [-2147483648, 2147483648, None], [None, None, None], "W", sensor.SensorDeviceClass.POWER),
     ],
 )
-def test_legacy_meter_phase_values_and_sample_time(field, raw, expected, unit, device_class) -> None:
+def test_legacy_meter_phase_values(field, raw, expected, unit, device_class) -> None:
     coordinator = _legacy_meter(GetMeterDataResponse(**{field: raw, "tim": "2026-11-03 06:27:48"}))
     descriptions = _meter_phase_descriptions(coordinator, field)
     assert [d.data_field_path for d in descriptions] == [[field, phase] for phase in range(3)]
@@ -431,7 +431,7 @@ def test_legacy_meter_phase_values_and_sample_time(field, raw, expected, unit, d
         assert description.device_class is device_class
         assert description.state_class is sensor.SensorStateClass.MEASUREMENT
         assert not description.entity_registry_enabled_default
-        assert entity.extra_state_attributes == {"meter_sample_time": "2026-11-03 06:27:48"}
+        assert entity.extra_state_attributes is None
 
     # A phase that the meter does not report is unknown.
     coordinator.data[METER_IDENTIFIER]["legacy"]["data"] = GetMeterDataResponse(**{field: [1]})
@@ -513,11 +513,13 @@ def test_sample_time_preserves_source_time_with_timezone(value, device_type, dev
         (179, "Cloud connection lost"),
         (999, "Unknown (code: 999)"),
         (65535, None),
-        (None, None),
     ],
 )
 def test_inverter_warning_has_readable_message_and_raw_code(code, expected) -> None:
     coordinator = FakeCoordinator()
+    # An inverter that reports no warning code gets no sensor.
+    assert _inverter_descriptions(coordinator, "warning_code") == []
+
     coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].wan = code
     (description,) = _inverter_descriptions(coordinator, "warning_code")
     entity = sensor.SolplanetSensor(description, "inv-1", coordinator)
@@ -525,6 +527,13 @@ def test_inverter_warning_has_readable_message_and_raw_code(code, expected) -> N
     assert entity.extra_state_attributes == {"code": code}
     assert description.entity_category is sensor.EntityCategory.DIAGNOSTIC
     assert description.entity_registry_enabled_default
+
+    # A registered sensor stays when the code stops being reported.
+    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].wan = None
+    assert _inverter_descriptions(coordinator, "warning_code") == []
+    coordinator.entity_registry.register("sensor", "solplanet_inv-1_wan")
+    assert [d.key for d in _inverter_descriptions(coordinator, "warning_code")] == ["inv-1_wan"]
+    assert _values([description], "inv-1", coordinator) == [None]
 
 
 _CUSTOM_SLOTS = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [ScheduleSlot(22, 0, 2, "charge")]}
@@ -534,14 +543,12 @@ _TIME_OF_USE_WEEK = {
 
 
 @pytest.mark.parametrize(
-    "key, data_type, data, mode, other_mode, attributes",
+    "key, data_type, data, attributes",
     [
         (
             "custom_schedule_today",
             "schedule",
             {"slots": _CUSTOM_SLOTS, "Pin": 3000, "Pout": 12000},
-            4,
-            2,
             {
                 "periods_today": ["22:00 - 00:00 (charge)"],
                 "weekly_schedule": {
@@ -555,8 +562,6 @@ _TIME_OF_USE_WEEK = {
             "time_of_use_schedule_today",
             "time_of_use",
             _TIME_OF_USE_WEEK,
-            5,
-            4,
             {
                 "energy_pattern": "load_first",
                 "periods_today": TIME_OF_USE_PERIODS[1:],
@@ -565,9 +570,7 @@ _TIME_OF_USE_WEEK = {
         ),
     ],
 )
-def test_schedule_today_shows_the_week_and_is_available_only_in_its_mode(
-    key, data_type, data, mode, other_mode, attributes
-) -> None:
+def test_schedule_today_shows_the_week_in_every_work_mode(key, data_type, data, attributes) -> None:
     coordinator = FakeCoordinator()
     battery = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
     battery[data_type] = data
@@ -578,28 +581,31 @@ def test_schedule_today_shows_the_week_and_is_available_only_in_its_mode(
         assert entity.entity_category is sensor.EntityCategory.DIAGNOSTIC
         assert entity.extra_state_attributes == {"day": "Mon"} | attributes
 
-    for battery_type, battery_mode, expected in (
-        (1, mode, True),
-        (1, other_mode, False),
-        (2, mode, False),
-        (None, None, False),
-        (1, mode, True),
-    ):
-        battery["info"].type, battery["info"].mod_r = battery_type, battery_mode
-        assert entity.available is expected
+    # The schedule stays saved while another mode runs, and even without the battery settings.
+    for info in (SimpleNamespace(type=1, mod_r=2), SimpleNamespace(type=2, mod_r=1), None):
+        battery["info"] = info
+        assert entity.available
     coordinator.last_update_success = False
-    assert not entity.available
-    coordinator.last_update_success = True
-    battery["info"] = None
     assert not entity.available
 
     with _at(_TUESDAY):
         assert _values([description], "bat-1", coordinator) == [0]
-        # Before the first complete read there is no schedule to show.
-        battery[data_type] = {}
-        entity = sensor.SolplanetSensor(description, "bat-1", coordinator)
-        assert entity.native_value is None
-        assert entity.extra_state_attributes is None
+
+
+def test_time_of_use_schedule_is_shown_only_when_the_gateway_reports_it():
+    coordinator = FakeCoordinator()
+    battery = coordinator.data[BATTERY_IDENTIFIER]["bat-1"]
+    for unread in ({}, {"time_of_use": None}):
+        battery.pop("time_of_use", None)
+        battery.update(unread)
+        assert _battery_descriptions(coordinator, "time_of_use_schedule_today") == []
+
+    # A registered sensor stays while the plan cannot be read, and shows nothing.
+    coordinator.entity_registry.register("sensor", "solplanet_battery_bat-1_time_of_use_schedule_today")
+    (description,) = _battery_descriptions(coordinator, "time_of_use_schedule_today")
+    entity = sensor.SolplanetSensor(description, "bat-1", coordinator)
+    assert entity.native_value is None
+    assert entity.extra_state_attributes is None
 
 
 def test_line_voltages_are_shown_only_when_the_inverter_reports_them():
@@ -640,6 +646,7 @@ def test_battery_power_limits_are_shown_only_when_the_battery_reports_them():
 
 async def test_schedule_today_rolls_over_at_local_midnight_and_removes_listener(hass):
     coordinator = FakeCoordinator()
+    coordinator.data[BATTERY_IDENTIFIER]["bat-1"]["time_of_use"] = {"Mon": _TIME_OF_USE_WEEK["Mon"]}
     for key in ("custom_schedule_today", "time_of_use_schedule_today", "sample_time"):
         (description,) = _battery_descriptions(coordinator, key)
         entity = sensor.SolplanetSensor(description, "bat-1", coordinator)

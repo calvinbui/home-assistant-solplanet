@@ -13,8 +13,8 @@ Primary power, energy, state-of-charge, control, warning, and error entities are
 Use the inverter device to monitor power, production, frequency, temperatures, working hours, errors, and phase or MPPT values. Supported systems also have a **Power** configuration switch.
 
 The **Warning** sensor shows the warning description and has the code as an
-attribute. If the code has no known description, it shows the code. Missing readings
-show **Unknown**.
+attribute. If the code has no known description, it shows the code. It is only created
+once the inverter reports a warning code.
 
 Turning off **Power** can stop the inverter. Keep this switch away from general-purpose dashboards and automations unless you deliberately need it.
 
@@ -54,7 +54,7 @@ view the schedule, open **Custom schedule today > Menu > Details** under
 **Diagnostic** on the battery device page. Use the schedule actions under
 **Developer Tools > Actions** to change it.
 
-In **Time of use mode**, open **Time of use schedule today > Menu > Details** to view
+For **Time of use mode**, open **Time of use schedule today > Menu > Details** to view
 the schedule saved in the Solplanet app. Use **Solplanet: Replace Time Of Use Day**
 to replace one or more days of it.
 
@@ -78,8 +78,7 @@ Use the main meter device to monitor grid power, voltage, current, power factor,
 Meters that report separate phase readings provide **AC phase voltage**,
 **AC phase current** and **AC phase power**. Some meters also report **Frequency**.
 These readings use the existing meter polling interval. If a sensor is disabled,
-enable it from the meter's entity list. The phase readings include the meter's
-timestamp in `meter_sample_time`. Missing or unsupported readings show **Unknown**.
+enable it from the meter's entity list. Missing or unsupported readings show **Unknown**.
 
 The **Sample time** sensor shows the timestamp reported by an inverter, battery
 or legacy main meter. If the sensor is disabled, enable it from the device's

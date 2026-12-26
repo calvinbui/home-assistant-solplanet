@@ -39,7 +39,6 @@ from .client import (
     format_battery_config,
     is_grid_status,
     is_line_voltages,
-    runs_schedule,
 )
 from .const import (
     BATTERY_IDENTIFIER,
@@ -650,13 +649,7 @@ class SolplanetDataUpdateCoordinator(DataUpdateCoordinator[SolplanetData]):
                 translation_key="battery_operation_failed",
                 translation_placeholders={"error": error_detail(err)},
             ) from err
-        was_time_of_use = runs_schedule(
-            self.runtime.data[BATTERY_IDENTIFIER].get(sn, {}).get("info"), "time_of_use"
-        )
         self.runtime.store_battery_info(sn, info)
-        # The plan is only read while its mode runs, so the last one known may be missing or old.
-        if runs_schedule(info, "time_of_use") and not was_time_of_use:
-            self.hass.async_create_task(self.runtime.async_request_metadata_refresh())
 
     async def _async_read_back_schedule(self, written: dict[str, Any]) -> dict[str, Any] | None:
         """Return the schedule read straight after a write, if it shows what was written.
@@ -1134,25 +1127,20 @@ class SolplanetMetadataUpdateCoordinator(SolplanetDataUpdateCoordinator):
 
             updated[battery_id] = entry
 
-        time_of_use = await self._async_get_time_of_use_schedule(updated)
+        time_of_use = await self._async_get_time_of_use_schedule()
         for entry in updated.values():
             if time_of_use is not None:
                 entry["time_of_use"] = time_of_use
             else:
-                entry.setdefault("time_of_use", {})
+                entry.setdefault("time_of_use", None)
 
         self.runtime.data[BATTERY_IDENTIFIER] = updated
 
-    async def _async_get_time_of_use_schedule(
-        self, batteries: dict[str, dict[str, Any]]
-    ) -> TimeOfUseWeek | None:
-        """Return the Time of use plan while a battery uses it, otherwise None.
+    async def _async_get_time_of_use_schedule(self) -> TimeOfUseWeek | None:
+        """Return the Time of use plan, which is saved in every work mode.
 
-        The plan costs one request per weekday, so it is only read in Time of use mode. A
-        failed or partial read returns None and the last complete plan stays in place.
+        A failed or partial read returns None and the last complete plan stays in place.
         """
-        if not any(runs_schedule(entry.get("info"), "time_of_use") for entry in batteries.values()):
-            return None
         try:
             return await self.api.get_time_of_use_schedule()
         except Exception as err:
