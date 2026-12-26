@@ -57,7 +57,7 @@ from .entity import SolplanetEntity, SolplanetEntityDescription, get_entity_uniq
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
-# How long a daily counter keeps its last value while the inverter's own day is missing.
+# How long a daily counter keeps its last value while the day of its readings is not known.
 INVERTER_DAY_TIMEOUT = timedelta(hours=1)
 
 
@@ -113,12 +113,16 @@ class SolplanetSensor(SolplanetEntity, SensorEntity):
 
         The day comes from the same reply as the counter, so the two change together. Moving
         last_reset late, or back again, would count a day's energy wrongly, so it only moves
-        forward. A reading without a usable day may be from either side of the reset and is not
-        used. Home Assistant's own day is only used for an inverter that has never reported a
-        usable day, or has not for INVERTER_DAY_TIMEOUT.
+        forward. A reading from before last_reset is not used, and neither is one without a usable
+        day, which may be from either side of the reset. Home Assistant's own day is only used for
+        an inverter that has never reported a usable day, or has not for INVERTER_DAY_TIMEOUT.
+
+        If the last readings of a day are not used, their change is missing from the statistics.
         """
         now = dt_util.now()
         day = _inverter_day(self.coordinator.data[INVERTER_IDENTIFIER][self._isn]["data"])
+        if day is not None and self.last_reset is not None and day < self.last_reset.date():
+            day = None
         if day is not None:
             self._has_inverter_day = True
             self._inverter_day_missing_since = None

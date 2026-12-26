@@ -107,6 +107,7 @@ Use a total energy entity when one is available. Daily entities such as **E-grid
 - Check the CT clamp and meter installation if import and export appear reversed.
 - Remember that loads outside the Solplanet meter's measurement point will not be included.
 - Earlier releases did not record **Energy produced today** correctly when it fell or went below zero. Updating does not correct statistics that are already recorded, and the day you update can count that day's value twice.
+- **Energy produced today** keeps its last value for up to an hour when the inverter's replies do not show which day they belong to. If that happens just before midnight, the change in that time is never added to that day's statistics. **Energy produced total** is not affected.
 
 Home Assistant calculates the energy-flow diagram from the sources you add. Our integration does not provide a separate house-load energy entity.
 
