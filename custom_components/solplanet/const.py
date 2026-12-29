@@ -96,7 +96,7 @@ INVERTER_ERROR_CODES = {
     77: "77 - Reserve, unknown error",
     78: "78 - Reserve, unknown error",
     79: "79 - Reserve, unknown error",
-    80: "80 - Reserve, unknown error",
+    80: "80 - Software Version Mismatch",
     81: "81 - Reserve, unknown error",
     305: "305 - Inverter Offline",
     2000: "2000 - DischgOverCur",
