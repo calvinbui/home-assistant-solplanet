@@ -21,6 +21,7 @@ from custom_components.solplanet.client import (
 )
 from custom_components.solplanet.const import (
     BATTERY_IDENTIFIER,
+    INVERTER_ERROR_CODES,
     INVERTER_IDENTIFIER,
     METER_IDENTIFIER,
 )
@@ -473,6 +474,36 @@ def test_dongle_and_battery_catalog_mappers() -> None:
         errors.data_field_value_mapper(SimpleNamespace(eb1=0xFFFF, eb2=0xFFFF, eb3=0xFFFF, eb4=0xFFFF))
         == "No errors"
     )
+    assert (
+        errors.data_field_value_mapper(SimpleNamespace(eb1=0x7FFF, eb2=0xBFFF, eb3=0xFFDF, eb4=0xFFFF))
+        == "Electric core temperature fault, Shutdown current abnormality, Battery short circuit"
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (0, "No error"),
+        (80, "80 - Software Version Mismatch"),
+        (2007, "2007 - Grid over vol"),
+        (4213, "Unknown (code: 4213)"),
+        (4402, "4402 - MPPT1 voltage high"),
+        (4409, "4409 - MPPT8 voltage high"),
+        (4600, "4600 - PV1 reverse connection"),
+        (4829, "4829 - PV30 AFCI self-check failed"),
+        (5205, "5205 - AFCI 6 malfunction"),
+        (5206, "5206 - PV7 AFCI fault"),
+        (5222, "5222 - PV23 AFCI fault"),
+        (5415, "5415 - Boost8 overcurrent"),
+        (5430, "5430 - Boost6 flyover capacitor total hardware overvoltage"),
+        (8100, "8100 - BMS1 Communication data error"),
+        (8213, "Unknown (code: 8213)"),
+        (9315, "9315 - BMS2 Static current self-test failure"),
+    ],
+)
+def test_inverter_error_codes_have_descriptions(code: int, expected: str) -> None:
+    """Plain, grouped and battery error codes all resolve to the app's descriptions."""
+    assert sensor._create_dict_mapper(INVERTER_ERROR_CODES)(code) == expected
 
 
 async def _setup_sensor_platform(
