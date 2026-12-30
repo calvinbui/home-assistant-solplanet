@@ -264,6 +264,12 @@ def _create_sample_time_description(isn: str, device_type: str) -> SolplanetSens
     )
 
 
+def _inverter_error(value: int) -> str:
+    """Describe an error code, treating 100-199 as 0-99 like the Solplanet app does."""
+    code = value - 100 if 100 <= value < 200 else value
+    return INVERTER_ERROR_CODES.get(code, f"Unknown (code: {value})")
+
+
 def _inverter_warning(value: int) -> str | None:
     """Keep unknown warning codes visible and unsupported values unknown."""
     if value == 0xFFFF:
@@ -559,7 +565,7 @@ def create_inverter_entities_description(
             data_field_device_type=INVERTER_IDENTIFIER,
             data_field_data_type="data",
             data_field_path=["err"],
-            data_field_value_mapper=_create_dict_mapper(INVERTER_ERROR_CODES),
+            data_field_value_mapper=_inverter_error,
         ),
         SolplanetSensorEntityDescription(
             key=f"{isn}_fac",
