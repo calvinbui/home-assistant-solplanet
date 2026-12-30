@@ -742,6 +742,25 @@ def test_sample_time_preserves_source_time_with_timezone(value, device_type, dev
 @pytest.mark.parametrize(
     "code, expected",
     [
+        (0, "No error"),
+        (35, "35 - Utility Loss"),
+        (100, "No error"),
+        (135, "35 - Utility Loss"),
+        (199, "Unknown (code: 199)"),
+        (200, "Unknown (code: 200)"),
+        (305, "305 - Inverter Offline"),
+    ],
+)
+def test_inverter_error_accepts_codes_offset_by_100(code: int, expected: str) -> None:
+    coordinator = FakeCoordinator()
+    coordinator.data[INVERTER_IDENTIFIER]["inv-1"]["data"].err = code
+    (description,) = _inverter_descriptions(coordinator, "error_code")
+    assert _values([description], "inv-1", coordinator) == [expected]
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
         (0, "No warning"),
         (30, "Warning cleared"),
         (175, "Low battery charge"),
