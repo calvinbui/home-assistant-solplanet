@@ -747,6 +747,8 @@ def test_sample_time_preserves_source_time_with_timezone(value, device_type, dev
         (175, "Low battery charge"),
         (177, "Battery connection lost"),
         (179, "Cloud connection lost"),
+        (192, "Meter or CT connection abnormal"),
+        (193, "Grid loss"),
         (999, "Unknown (code: 999)"),
         (65535, None),
     ],
@@ -770,6 +772,15 @@ def test_inverter_warning_has_readable_message_and_raw_code(code, expected) -> N
     coordinator.entity_registry.register("sensor", "solplanet_inv-1_wan")
     assert [d.key for d in _inverter_descriptions(coordinator, "warning_code")] == ["inv-1_wan"]
     assert _values([description], "inv-1", coordinator) == [None]
+
+
+def test_battery_warnings_describe_both_warning_fields() -> None:
+    battery = sensor.create_battery_entities_description(FakeCoordinator(), "bat-1")
+    warnings = next(item for item in battery if item.unique_id_suffix == "wb1")
+    assert (
+        warnings.data_field_value_mapper(SimpleNamespace(wb1=0xF7FF, wb2=0xFFFD, wb3=0xFFFF, wb4=0xFFFF))
+        == "Short circuit, Balancing short circuit"
+    )
 
 
 _CUSTOM_SLOTS = {day: [] for day in BatterySchedule.DAYS} | {"Mon": [ScheduleSlot(22, 0, 2, "charge")]}
